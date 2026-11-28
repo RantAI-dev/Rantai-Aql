@@ -26,6 +26,20 @@ services:
     command: ["Qwen/Qwen3-4B-Thinking-2507", "--served-model-name", "system2", "--port", "8002", "--dtype", "bfloat16",
               "--max-model-len", "8192", "--max-num-seqs", "2", "--enable-prefix-caching", "--enable-prompt-tokens-details", "--reasoning-parser", "qwen3",
               "--max-logprobs", "5", "--gpu-memory-utilization", "0.12"]
+  # Knowledge (Phase 20): SurrealDB for the bases, documents, passages and graph.
+  aql-kb:
+    image: surrealdb/surrealdb:v3.3.5
+    command: ["start", "--bind", "0.0.0.0:8000", "--log", "warn", "--no-banner", "surrealkv:///data/kb.db"]
+    # The same password as aql-data/surreal/root.secret (the gateway's password_file). Put it in deploy/gb10/.env as
+    # AQL_KB_PASS=...; the image has no shell to read the file itself.
+    environment: {SURREAL_USER: root, SURREAL_PASS: "${AQL_KB_PASS:?set AQL_KB_PASS in deploy/gb10/.env}"}
+    volumes: ["kb-data:/data"]
+    restart: unless-stopped
+  # Knowledge embeddings: Qwen3-Embedding-0.6B on vLLM's /v1/embeddings (the gateway sends Qwen3's query format).
+  aql-embed:
+    <<: *vllm
+    command: ["Qwen/Qwen3-Embedding-0.6B", "--served-model-name", "Qwen3-Embedding-0.6B", "--port", "8003", "--runner", "pooling",
+              "--max-model-len", "8192", "--gpu-memory-utilization", "0.04"]
   gateway:
     build: {context: ../.., dockerfile: deploy/docker/Dockerfile.gateway}
     image: rantai-aql/gateway:dev
@@ -37,8 +51,8 @@ services:
     security_opt: ["seccomp=unconfined", "apparmor=unconfined"]   # the verifier sandbox needs namespaces (see deploy/docker)
     ports: ["8096:8080"]
     volumes: ["aql-data:/app/data/runtime"]
-    depends_on: [aql-s1, aql-s2]
+    depends_on: [aql-s1, aql-s2, aql-kb, aql-embed]
     restart: unless-stopped
 secrets:
   nafs_tokens: {file: ../docker/secrets/nafs_tokens}
-volumes: {hf-cache: {}, aql-data: {}}
+volumes: {hf-cache: {}, aql-data: {}, kb-data: {}}
