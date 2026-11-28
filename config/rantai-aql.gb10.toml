@@ -105,7 +105,7 @@ allow_draft_conditioned_ablation = true   # ER-004 coupling test only; never use
 
 
 [deliberation.adaptive_exit]           # P7-T08 / FR-082: probe-and-verify early exit from System 2 reasoning
-enabled = true                         # llama-server only (raw continuation with a cached prefix); vLLM uses the standard path
+enabled = false                        # GB10 runs vLLM: the early exit needs llama-server's raw continuation, so it is off (the gateway warned it did nothing)
 probe_every_tokens = 256               # probe at the latest after this many reasoning tokens without a reflection signal
 min_gap_tokens = 64                    # never probe sooner than this after the previous probe (DTSR k = 64)
 probe_max_tokens = 24                  # the probe asks for the answer alone, in a few tokens
@@ -289,7 +289,7 @@ wall_clock_s = 900
 keep_exchanges = 3                     # exchanges kept after each context reset
 context = "append"                     # Phase 11: "append" = Codex transcript (prompt cache reused, compacted when long); "reset" = Phase 10 loop
 compact_at_tokens = 2600               # append mode: compact before a call when the transcript estimate exceeds this (System 1 slots hold 4,096 tokens)
-constrain = true                       # sample each action under the step's GBNF grammar (Codex's apply_patch grammar; llama-server only)
+constrain = false                      # GB10 runs vLLM, which has no GBNF grammar: replies are parsed as free text either way (the gateway warned when on)
 stream_cut = true                      # end the model's stream as soon as its action is complete
 notes = 2                              # prose lines System 1 may write before an action under the grammar
 edit_format = "auto"                   # "auto": whole solution.py while it is missing or short, a patch or the whole file above; "any"; "whole"

@@ -29,6 +29,9 @@ services:
   # Knowledge (Phase 20): SurrealDB for the bases, documents, passages and graph.
   aql-kb:
     image: surrealdb/surrealdb:v3.3.5
+    # The image runs as "nonroot" (uid 65532), but a new named volume is owned by root, so SurrealDB could not create
+    # its datastore ("Permission denied"). Run it as root; the volume holds only the knowledge store.
+    user: "0"
     command: ["start", "--bind", "0.0.0.0:8000", "--log", "warn", "--no-banner", "surrealkv:///data/kb.db"]
     # The same password as aql-data/surreal/root.secret (the gateway's password_file). Put it in deploy/gb10/.env as
     # AQL_KB_PASS=...; the image has no shell to read the file itself.
@@ -39,7 +42,7 @@ services:
   aql-embed:
     <<: *vllm
     command: ["Qwen/Qwen3-Embedding-0.6B", "--served-model-name", "Qwen3-Embedding-0.6B", "--port", "8003", "--runner", "pooling",
-              "--max-model-len", "8192", "--gpu-memory-utilization", "0.04"]
+              "--max-model-len", "8192", "--gpu-memory-utilization", "0.025"]   # 3 GB: a 0.6B model; keeps 8 GB of host memory free beside System 1 and 2
   gateway:
     build: {context: ../.., dockerfile: deploy/docker/Dockerfile.gateway}
     image: rantai-aql/gateway:dev
