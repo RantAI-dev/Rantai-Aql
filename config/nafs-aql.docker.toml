@@ -157,10 +157,33 @@ commit_idle_minutes = 0                # save a chat as a file (transcript and m
 
 [shadow]                               # Phase 30: ShadowPrefill - the model a conversation may switch to reads it in unused time (Smiley Core only)
 between_turns = true                   # after a reply, while nothing else runs, the model that did not answer reads the conversation
+answering_model = true                 # the model that answered reads it too, first: the next turn replays its reply in another form (Phase 34)
 idle_delay_ms = 1500                   # wait this long after a reply, with nothing in flight, before starting
 at_arrival = false                     # while the quick model drafts, the reasoning model reads the same prompt (both share the cores)
 arrival_duty = 0.25                    # share of time an arrival shadow may compute (0.05 to 1)
 stable_prefix = true                   # keep what changes with each question out of the system prompt, so each turn's prompt begins with the last
+
+[arc]                                  # Phase 38: reasoning cache (after CPU-ARC, arXiv 2611.09891) - System 2's answers kept as code System 1 can run again
+enabled = true
+serve = true                           # answer from trusted entries (off: entries are built and compared, never served)
+build = true                           # build entries from System 2's answers while no request is in flight
+dir = "data/arc"                       # cache.json, the build queue and the compiled module (POST /v1/arc/compile)
+domains = ["math"]                     # kinds of question that are cached
+admit = ["verified", "consensus"]      # assurance a System 2 answer needs before it is built into an entry
+trust_after = 2                        # agreements with the models' own answers before an entry is served (0: at once)
+min_similarity = 0.80                  # lowest meaning-vector similarity an entry can ever be used at
+serve_similarity = 0.85                # similarity needed until an entry has agreed at a lower one (each entry learns its floor); 0.80 lost nothing with the guards on the Phase 38 set
+link_similarity = 0.80                 # similarity at which a do() description reuses another entry's function
+model_extraction = true                # System 1 reads the values when the template and the shape do not match
+same_check = true                      # on the meaning tier, System 1 is first asked whether it is the same question (refused 5 of 6 near misses)
+build_rounds = 3                       # builder rounds per entry; each failed check is fed back
+build_thinking_budget = 1024
+build_max_tokens = 3072
+build_reasoning_chars = 2500           # how much of System 2's reasoning (its end) the builder reads
+poll_s = 20
+queue_cap = 64
+max_entries = 500                      # past it the least used entry goes (entries others call are kept)
+run_timeout_s = 10                     # seconds one run of an entry may take in the sandbox
 
 [recall]                               # memory of earlier conversations: notes of finished turns, read back when a question says "my", "last time", "you said"
 enabled = true
@@ -220,6 +243,8 @@ rag_lexical_rescue = 10.0               # chat: a passage whose words match this
 graph_llm_url = ""   # Phase 3: the quick model extracts entities and relations ("" = graph off)
 graph_model = "system1"
 graph_max_tokens = 400
+graph_concurrency = 4                  # Phase 39: passages extracted at once, stored in order (identical graph): 1.63x on Smiley Core, 1.86x on Peregrine
+graph_constrain = true                 # Phase 39: reply constrained to the extraction schema where the engine can (Peregrine, llama.cpp): 12/12 parsed vs 11/12; Smiley Core ignores it
 entity_merge_similarity = 0.92         # same-type entities with name vectors this similar are one entity
 graph_facts = 12                       # chat, graph mode: facts put in the prompt
 graph_weight = 1.0                     # FR-K50: the graph's ranking as an arm beside the search's (0 = facts only)

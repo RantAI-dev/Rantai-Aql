@@ -4,7 +4,7 @@ resolver = "2"
 members = ["crates/nafs-types", "crates/nafs-harness", "crates/nafs-core", "crates/nafs-verify", "crates/nafs-memory", "crates/nafs-gateway", "crates/nafs-web", "crates/nafs-eval", "crates/nafs-bench", "crates/smiley-core", "crates/nafs-smiley-server", "crates/nafs-kb", "crates/nafs-memorilla", "crates/nafs-context"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 thiserror = "2.0.21"
 anyhow = "1.0.104"
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing", "macros"] }
 futures = "0.3.34"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 regex = "1"

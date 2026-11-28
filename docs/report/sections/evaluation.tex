@@ -107,6 +107,58 @@ against 17.9\,s and the twelve 131\,s against 303\,s (faster in 10 of 12
 pairs, one-sided sign test $p=0.02$), while the median first token was later
 (1.50\,s against 0.97\,s).
 
+\textbf{Two engines.} Table~\ref{tab:engines} compares Smiley Core and
+Peregrine on the same files, with identical greedy requests sent straight to
+each engine. The engines took turns within each of three rounds, with the
+order swapped between rounds; the host load was 5 to 26. All 42 answers were
+right on both. On \Sone\ the wall times do not differ (Peregrine faster in 7 of
+12 pairs, median ratio 0.97, sign test $p=0.77$): Peregrine reads prompts 1.3
+times faster and Smiley Core writes 1.14 times faster. On \Stwo\ Smiley Core
+was faster in 9 of 9 pairs (ratio 1.11, $p=0.004$), so it stays the default.
+With four simultaneous \Sone\ requests Peregrine wrote 39.4 tokens/s in
+total against 31.6. Its embeddings were faster in 12 of 12 batches (1.41
+times) with cosine at least 0.9996 to Smiley Core's vectors, so a base built
+on one engine can be searched with the other.
+
+Through the whole gateway, eight questions in automatic mode with the
+selection switched before every request (order rotated), all three
+selections (\Sone/\Stwo\ on Smiley/Smiley, Peregrine/Peregrine and
+Peregrine/Smiley) checked 7 of 7 checkable answers. Smiley Core needed 52\,s
+and no escalation, Peregrine 179\,s and the mixed pair 254\,s, each with two
+escalations; Peregrine's first token was the earliest (0.26\,s against
+0.72\,s). The gap is the two questions on which Peregrine's greedy draft
+failed the check; with eight questions this is an observation, not a rate.
+
+\begin{table}[t]
+\centering
+\caption{Smiley Core against Peregrine (medians; shared host).}
+\label{tab:engines}
+\scriptsize
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Model & Engine & TTFT & Read & Write & Wall \\
+ & & ms & tok/s & tok/s & s \\
+\midrule
+\Sone & Smiley Core & 384 & 67 & 17.0 & 0.49 \\
+\Sone & Peregrine & 406 & 88 & 14.9 & 0.53 \\
+\Stwo & Smiley Core & 215 & 23 & 10.0 & 51.2 \\
+\Stwo & Peregrine & 244 & 21 & 9.0 & 62.7 \\
+\midrule
+\multicolumn{2}{@{}l}{4 users, \Sone, total tok/s} & \multicolumn{4}{r@{}}{31.6 (Smiley) / 39.4 (Peregrine)} \\
+\multicolumn{2}{@{}l}{Embeddings, passages/s} & \multicolumn{4}{r@{}}{1.41$\times$ faster on Peregrine} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Building the graph.} On 12 passages of one paper, extraction ran at
+3.0 passages a minute on Smiley Core one at a time (the old setting), 3.45 on
+Peregrine one at a time and 6.42 four at a time, with the same 74 entities
+and 40 relations as one at a time. Under the schema it ran at 7.61 with 12 of
+12 replies parsed, against 11 of 12. On Smiley Core four at a time ran at
+5.54 against 3.39 passages a minute, again with an identical graph. The two
+engines extract different entities (mean Jaccard 0.63). Both outputs pass the
+same grounding and quote checks; which graph answers better was not measured.
+
 \textbf{Not repeating work.} Table~\ref{tab:speedups} collects the measured
 effect of each mechanism of Section~\ref{sec:inference}.
 
@@ -247,6 +299,20 @@ modes seen in practice, such as a run that spent its whole 900\,s cap on
 repeated indentation errors. Pruning old observations before compaction is
 likewise inert here: the model is never shown more than about 930 bytes of
 evidence, and 16 paired runs had identical action sequences.
+
+\textbf{The first step on an empty workspace.} A person describes a function
+and its tests on the Code page and watches the run step by step. The first
+live run showed \Sone\ answering an empty workspace by copying the example
+action of its instructions (``run the checks''), with no file to run. The
+instructions now ask for the whole program when there is no file, the reply
+parser accepts the fences small models actually write (a language tag such as
+\texttt{python3}, a closing fence only at the start of a line), and a request
+to run a file that does not exist is answered with what is missing. On twelve
+functions written from nothing, one step each on \Sone, the first step
+produced a program that passed its hidden tests in 1 of 12 before the change
+and in 12 of 12 after (median 7.9\,s a step); the before arm ran a missing
+file in 9 of 12. This is one model, one set of small tasks and one run per
+arm.
 
 \textbf{Lean.} The protocol is validated end to end with the real binary, but
 Qwen3-4B-Thinking in 4 bits does not yet write valid Lean~4: for $n+0=n$,
@@ -496,6 +562,8 @@ of it one embedding call; when it does not, the step costs nothing. This is a
 check of function, not of recall quality over a long history: no set of real
 multi-session conversations with known answers was available.
 
+\input{sections/arc_eval.tex}
+
 \subsection{What did not pay}
 \label{sec:eval:negative}
 Table~\ref{tab:negative} lists what was built or measured and not adopted.
@@ -543,18 +611,22 @@ Cutting the passages of a prompt at the largest drop in similarity & 3.90 to 3.7
 
 \subsection{Validation}
 \label{sec:eval:validation}
-The workspace has 539 Rust tests, including the ported upstream suites of the
-patch parser and the Lean rules, bit-identity tests of the batched engine and
-parity tests of the memory module; formatting, lints and dependency audits
-are clean. Live sweeps on the final build pass: the API contract, 26 of 26
+The workspace has 597 Rust tests, including the ported upstream suites of the
+patch parser and the Lean rules, bit-identity tests of the batched engine,
+parity tests of the memory module, and the reasoning cache's own tests (the
+runtime, the guards and the compiled module run in the sandbox); formatting
+and lints are clean. Live sweeps on the final build pass: the API contract
+(every stored reply, decision and trace valid against its schema), 26 of 26
 security probes (sandbox escape, injection, authentication, limits) with no
-open high-severity finding, 33 of 33 knowledge-security checks, 74 of 74
-end-to-end checks of every endpoint and page, 10 of 10 chat-room checks, 55
-knowledge checks, 14 of 14 checks of the conversation memory, 53 of 53 checks
-of the agent harness and all nine acceptance tests (the first token of a
-quick reply after 0.14\,s; a verified deliberate answer after 53\,s against
-a target of 240\,s). The acceptance latencies depend on what else the machine
-is doing: an earlier sweep the same day, under a load average of 30 to 40
-from other workloads, missed both targets (2.6\,s and 420\,s) with correct
-answers. The security suite earlier found one high-severity issue, since
-fixed: sandboxed code could signal other processes.
+open high-severity finding, 33 of 33 knowledge-security checks, 103 of 103
+end-to-end checks of every endpoint and page, 10 of 10 chat-room checks, 81
+knowledge checks (one skipped), 53 of 53 checks of the agent harness, and
+eight of nine acceptance tests (a verified deliberate answer after 47\,s
+against a target of 240\,s). The ninth, a quick reply to a greeting, was
+escalated because the calibrated gate has no certified bound for open
+questions (Section~\ref{sec:limits}); it predates the cache. The contract
+suite found that the first cached answers recorded a one-state trace; they
+now record that the cache answered and then that the answer was accepted. The
+security suite earlier found one high-severity issue, since fixed: sandboxed
+code could signal other processes.
+

@@ -187,3 +187,97 @@ Decision 003: condition 1 (>= 10 items, no loss, median ratio < 0.7) is met; con
 ## Phase 32-33 (2026-11-14): saved diagrams, Nivo charts, and asking the models for them
 
 Phase 32 (`3bcc02c`): saved SVG now carries its styles, Save PNG, state diagrams, Expand, Copy LaTeX. Phase 33: real Nivo 0.99 vendored (`nivo.js`, built by `tools/nivo-bundle`), a `chart` JSON block with eleven kinds, a Save CSV/SVG/PNG bar, a lenient reader for small models (fence, brackets, shapes), `visual.rs` (one instruction with an example of the kind asked for; `assistant.visual_hints`), a sweep of the quick model (`scripts/visual_sweep.py`: nothing added 0/22 drawn; adopted wording 21/22 drawn and 16/22 exactly right). Decision 025; 197 renderer checks.
+
+## Phase 34 (2026-11-22): FreeToken assessed for Smiley Core
+
+Request: research FreeToken (arXiv 2608.16157, code in `third_party/FreeToken`), assess Smiley Core against it, implement what
+improves inference on a CPU, measure, review, document. Research and strategy: `docs/research/freetoken_assessment.md`.
+The machine was shared throughout (a second session building and testing the upstream Smiley project, a model download, a
+browser; load 8 to 25, at times far higher), so every comparison is interleaved and reported with its load.
+
+| When | Unit of work | Evidence |
+|---|---|---|
+| 06:35 | Paper read; FreeToken's source traced (anchors, double buffering, CPU executor, bandwidth profile, cache rebuild, loading). The code has one anchor (the tool-call opener), off by default, and it does nothing for full-attention models | research note §1 |
+| 06:45 | `models/` and `rust/target` found empty; owner approved the download of the two chat models and the embedding model (4.2 GB); engine rebuilt | `scripts/fetch_models.sh` |
+| 06:55 | Baseline: what a request pays to take a kept conversation over and give it back (27 to 74 ms in, 53 to 205 ms out) | `benchmarks/engine_phase34/handoff_before.txt` |
+| 07:05 | Engine: `prefix::CacheStore` (caches moved, not copied; turn tokens decide take or copy; a live slot is a source; the newest conversation always kept), first token from the last prompt chunk's pass, error returns the cache | `handoff_after.txt`; 7 serving tests against the real model pass |
+| 07:25 | Engine: `pool::Claims` (blocks claimed, own share first) in the matmul groups and attention; `Model::read_ahead`; server: `/v1/cache`, `--no-read-ahead`, `--no-fuse-first-token`, metrics; gateway: `[shadow] answering_model` | unit tests for claims, the store and the cache pass |
+| 07:57 | Interleaved comparison, three rounds, old engine against new: 4B model at 2,048 tokens, hand-off 457 ms to 0, first token 1.07 s to 0.57 s. The 1.7B rows ran at load 60 to 95 and are being repeated | `benchmarks/engine_phase34/handoff_ab.json` |
+| 08:13 | Claimed blocks, first version (idle workers took from the front of a neighbour's share): 5 to 10 % slower than fixed shares with three threads. Changed to take from the back and leave each owner its last block | `benchmarks/engine_phase34/claim_system1_run1.txt` |
+| 08:22 | Claimed blocks against fixed shares, 1.7B model, 12 paired rounds per setting (load 7 to 17): four threads write +19 % (12 of 12 rounds) and read +14 % (12 of 12); three threads +2 % (7 of 12, inside noise); with one busy thread beside the engine +8 % writing at either width | `benchmarks/engine_phase34/claim_system1.txt` |
+| 08:22 | Kernel guard: Q4_K 95 ns a row in the old and the new build (two interleaved runs); the claim sits outside the dot kernels | `benchmarks/engine_phase34/kbench_old_new.txt` |
+| 08:33 | 1.7B model repeated at load 6 to 12: hand-off 84 ms to 0 at 512 tokens and 240 ms to 0 at 2,048; first token 244 to 184 ms and 329 to 229 ms. Prompt reading on four threads: new at or above old in 3 of 3 pairs (58.1/52.3, 53.1/45.5, 51.2/50.0 tokens a second) | `handoff_ab_system1.json`, `prefill_old_new.txt` |
+| 08:40 | Six engine tests against the real model written for the new store, the copy from a live slot, the fused first token and the budget (`serve::tests`, the block after "Phase 34"); **not yet run** | `rust/crates/smiley-core/src/serve.rs` |
+| 08:45 | Whole-workspace release build started (needed for the gateway); session stopped here at its usage limit | - |
+
+**State when the session stopped (nothing committed, nothing pushed):**
+
+- Done and measured: zero-copy prefix store, first token from the last prompt chunk, claimed blocks (see the rows above).
+- Built, compiled, not yet measured: `Model::read_ahead` (`scripts/cold_start.py` is written for it), `[shadow] answering_model`
+  (`scripts/turn_reuse.py` is written for it; needs the full stack up), `/v1/cache`.
+- Not done: run the new engine tests and `cargo test --release --workspace`, `cargo fmt` and clippy; claim_bench on the 4B
+  model; the cold-start and between-turns measurements; the live sweeps (`scripts/live_sweep.sh`); the independent code
+  review (started, stopped unfinished); results section of `docs/research/freetoken_assessment.md`; decision 026;
+  ASSUMPTIONS A-175 onward; the report (`docs/report/sections/inference.tex`, `evaluation.tex`, `refs.bib`), README,
+  `docs/features_and_results.md`, `docs/roadmap/STATUS.md`, the config schema (`scripts/gen_config_schema.py`); commit and
+  push to GitHub `origin/main`.
+- Left for the owner: `models/README.md` shows as deleted in the working tree (it was deleted before this session; not
+  staged). A side worktree of the previous commit, used for old-against-new runs, is registered in git
+  (`git worktree list`); remove it with `git worktree remove --force <path>` when the comparisons are finished.
+
+### Resumed 2026-11-22 11:45 (the owner asked to continue, then for Phases 35 to 37: `docs/prompts/PRODUCT_QUALITY_PROMPT.md`)
+
+| When | Unit of work | Evidence |
+|---|---|---|
+| 11:46 | Phase 34 work committed locally as it stood (`4524c8f`) | git |
+| 11:49 | The 12 engine serving tests pass, six of them new (take, copy, live-slot copy, fused first token, budget) | `cargo test --release -p smiley-core --lib serve::` |
+| 11:52 | Read-ahead: first request of a server on a model file the system had not cached, 9.2 s with it against 14.6 s without (3 rounds: 9.2/9.2/9.8 against 12.9/14.6/15.1); a warm request takes about 5 s | `benchmarks/engine_phase34/cold_start_system1.json` |
+| 11:58 | Claimed blocks on the 4B model, 8 paired rounds: four threads write +33 % (8 of 8) and read +10 % (7 of 8); three threads write +8 % (5 of 8), read +15 % (7 of 8) | `benchmarks/engine_phase34/claim_system2.txt` |
+| 12:10 | Research for Phases 35 to 37 written down: UI audit and scorecard, harness literature, website benchmark and use cases | `docs/research/uiux_audit_phase35.md`, `harness_ux_research.md`, `website_benchmark.md` |
+| 12:20 | Between turns, the model that answered reads the conversation too. Quick conversations, 9 later turns each way, interleaved: first token 4.25 s to 0.71 s, tokens read 188 to 41, whole turn 11.3 s to 9.3 s | `benchmarks/engine_phase34/turn_reuse_fast.json` |
+| 12:49 | The same for conversations answered by the reasoning model, 6 later turns each way (load 22, another session and a build running): first token 18.6 s to 2.4 s, whole turn 104 s to 62 s; 5 of 6 turns at 2.2 to 2.6 s, one at 18.6 s where the reading had not finished in the 30 s pause. The script's token count shows only the last model call of a reasoning turn and is not used here | `benchmarks/engine_phase34/turn_reuse_slow.json` |
+
+## Phases 35 to 37 (started 2026-11-22): product quality
+
+Prompt: `docs/prompts/PRODUCT_QUALITY_PROMPT.md`. Audit and scorecard: `docs/research/uiux_audit_phase35.md`.
+
+| Part | State | Evidence |
+|---|---|---|
+| Settings dialog: explanation and default for every setting, presets, "as this service is set up" for the balance, find a setting, put one or all back, `#/settings` link | written, not yet tried in a browser | `app.js` `openSettings` |
+| Dialog shell: a plain container (rename of a knowledge base saves; Enter in a text box no longer closes it), unsaved-text guard for the file editor | written, not yet tried in a browser | `index.html`, `app.js` `closeModal` |
+| Segmented controls say which button is chosen (all pages) | written | `app.js` `segSync` |
+| Faint text darkened to pass contrast on the page background | written | `app.css` |
+| Answers: tables sort, copy as Markdown, save as CSV, buttons always visible; code wrap, save, line numbers; footnotes; a figure opened larger is a dialog with zoom | written; 221 render checks pass (24 new) | `node scripts/render_test.mjs` |
+| Chat: edit a message and send it again, Regenerate replaces the answer (store `rewind_conversation`, request `rewind_to`), one spoken "writing" and "ready" in place of the streamed words | written; store test written; not yet compiled or tried | `nafs-memory`, `nafs-types`, `app.js` |
+| Documents in: Excel (`.xlsx`, a heading and tables per sheet, header repeated every 40 rows), CSV/TSV, Word lists and Markdown tables | written, type-checks; tests running | `nafs-kb/src/parse.rs` |
+| Documents out: Markdown, text, web page, LaTeX, CSV (own writers) and Word, PowerPoint, Excel, PDF (libraries already in the build); `POST /v1/export`, "Save as…" on an answer and on a chat | written, type-checks; tests running | `nafs-kb/src/export.rs`, `nafs-gateway/src/docs.rs` |
+| Attach a file to one question (`POST /v1/parse`, paperclip, drop, paste; 8,000 characters beside the question, and it says what was cut) | written, type-checks | `app.js` |
+| Chat: rename a chat | written | `app.js` |
+| Knowledge page: files dropped anywhere; graph saved as SVG or PNG, filter by kind, Fit fits what is drawn, arrow keys and + − 0, relation labels on lit edges | written | `app.js` `drawGraph` |
+| Code page (`#/code`): task and tests form with checks beside the fields, each step as it ends, Stop, the checked program, earlier runs; routes `/v1/harness/runs` (start, list, read, stop) | written, type-checks | `nafs-gateway/src/agent_runs.rs`, `app.js` `routes.code` |
+| Agent loop: step notifications, stop flag (also ends the model call), status `stopped`; replies of small models read as meant (fence lines, `python3` tags, solution before example, run blocks that cannot run); a whole-file reply written from a shortened view is refused | written, type-checks; tests written | `nafs-harness/src/agent.rs` |
+| Config: values checked at load (named options, ranges), unknown keys reported at start and in `/v1/system`, options the active engine cannot honour named; schema regenerated (it had been missing `[shadow]` and `[context]`) | written, type-checks; tests written | `nafs-core/src/config.rs` |
+| Phase 34 review, decision 026, paper, README; push | pending | |
+| Workspace tests, clippy, live sweeps, version bump, screenshots, website, `third_party` clean-up | pending | |
+
+| When | Unit of work | Evidence |
+|---|---|---|
+| 13:05 | New unit tests pass: documents in and out 35 (round trips through Word, PowerPoint, Excel and PDF included), harness 92, config 3, gateway 23, copy lint 2, render 221; the workspace type-checks | `cargo test --release -p nafs-kb -p nafs-harness …`, `node scripts/render_test.mjs` |
+| 13:15 | In the browser on the new build: Settings (12 settings, presets, find, put back), table sort and export, code wrap and numbers, footnotes, attach a CSV to a question and get the right number, Regenerate replaces (2 stored messages before and after), edit and resend keeps the attachment, Save as (nine formats return a file), rename a chat | session |
+| 13:20 | Code page: a real run shown step by step, verified in 2 steps and 2 min 35 s. Its first step was wasted: the quick model copied the prompt's example and ran a file that does not exist | session |
+| 13:25 | Measured on 12 tasks that start with no file, one step each: **11 of 12 first steps tried to run `check.py`**, 1 wrote a program (and passed). Fix: a turn with nothing to run does not offer a run | `benchmarks/harness_phase35/first_step_before.json` |
+| 13:35 | The same 12 tasks after the fix: **12 of 12 first steps write the program and all 12 pass on that step** (median 7.9 s), against 1 of 12 before. A from-scratch task that took the reasoning model minutes (2 min 35 s in the live run above) is now answered by the quick model in seconds | `benchmarks/harness_phase35/first_step_after.json` |
+| 13:50 | Knowledge page in the browser: an answer exported as Word, Excel, PowerPoint and CSV, uploaded to a scratch base, all four read and found by search (the oil-change row with its header); graph Fit, + − 0 and arrows, kinds filter, 61 relation labels, Save SVG/PNG present. Scratch base and test chat deleted | session |
+| 14:00 | Own Excel writer (numbers as numbers, bold frozen header, a sheet per table named after its heading, nothing stored as a formula) in place of the library's, which repeated the heading as a row | `export::tests::a_spreadsheet_holds_the_tables_and_comes_back` |
+| 14:05 | `cargo clippy --workspace --all-targets -D warnings` clean; second checkpoint commit `6637472` (local) | git |
+| 14:10 | Decisions 026 (engine) and 027 (product quality), assumptions A-175 to A-191, research results, user guide; the knowledge sweep gains 25 document checks and the UI sweep the new pages, control names, Settings, the Code form and the answer controls | `docs/decisions/`, `scripts/kb_sweep.py`, `scripts/e2e_sweep.py` |
+| 14:15 | The whole workspace test suite passes on the second checkpoint (no failure) | `cargo test --release --workspace` |
+| 17:20 | Independent review of both commits: no engine request can start from a cache that does not match its tokens; nine findings, all corrected (a rewind that could lose a turn, rows left behind by a rewind, a spreadsheet that could ask for unbounded memory, a run that stayed "going" after a panic, configuration checks that refused files that used to work, formulas passed raw into LaTeX, maths delimiters rewritten inside code, a misjudged stored position, smaller things). Tests added for each | decision 027 "Review of both phases"; `cargo test -p nafs-memory a_turn_replaces`, `-p nafs-kb` (85 pass) |
+| 13:50 | Screenshots: the capture script now turns Advanced mode on for the Insights pages (they had been photographed as the "turn on Advanced mode" notice) and takes Settings, Save as, a file attached to a question and the Code page; both capture scripts answer `--help` instead of running | `scripts/capture_screenshots.py`, `docs/shared/screenshots/{settings,save_as,attach,code}.png` |
+| 13:57 | Technical paper: the engine changes with a results table, the agent's first step, the product pass with three figures, Excel and CSV readers, the FreeToken reference; it builds | `docs/report/sections/{inference,evaluation,architecture,knowledge}.tex` |
+| 17:36 | Website written by a second agent from `docs/research/website_benchmark.md` and reviewed here: landing, how it works, 16 use cases, evidence, docs, 404, `llms.txt`; no third-party asset; link check 0 problems; a phone-width overflow on the docs page corrected | `site/`, `.github/workflows/pages.yml`, `scripts/site_check.py` |
+| 17:40 | API description: the routes for watched agent runs, `/v1/parse`, `/v1/export`, and `rewind_to`, `shadow`, `stable_prefix` on a chat request (95 paths; API version 1.7.0) | `api/openapi.yaml`, `docs/api/api_reference.md` |
+| 17:41 | `third_party`: ten unused reference checkouts removed after checking each was an unmodified clone with an upstream (3.7 GB to 0.8 GB); llama.cpp, memorilla and vllm stay | `third_party/README.md` |
+| 17:42 | Version 0.2.0 in the workspace; README rewritten around the release | `rust/Cargo.toml`, `README.md` |
+| 18:20 | Live sweeps on the 0.2.0 build: contract passed, security 26 of 26 (no open high finding), rooms 10 of 10, knowledge 81 passed 1 skipped, knowledge security 33 of 33, code-agent harness 53 of 53. End to end first ran 97 of 102: five real findings (an unnamed textarea on the check panel, a missing hint on the theme row, the Code page 276 px wider than a phone, and two controls the check wrongly called unnamed); fixed, 102 of 102 on the rebuilt gateway | `logs/sweep_*.log`, `scripts/e2e_sweep.py` |
+| 18:30 | Acceptance: 8 of 9; MVP-A1 (a quick reply) took 67.5 s because the gate sent it to the careful model under a load average of 40 (another session was building); re-run at load 47: 146.8 s, same rule. Cause: the calibrated gate (fitted 2026-11-15, after the last acceptance run on 2026-11-14) has no certificate for the bin, so it escalates (`uncertified_bin`); not a latency-only failure. Recorded in the release notes as open | `logs/sweep_acceptance.log` |

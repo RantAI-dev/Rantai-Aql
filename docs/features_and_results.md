@@ -178,6 +178,39 @@ computation, 34 MB a passage), a trained pruner, int8 or truncated vectors (the 
 PageRank-ordered graph extraction, a 4-bit embedding model. **Where the time is:** four fifths of an answer from
 documents is the model reading the passages, at 50 to 60 tokens a second.
 
+## Phase 38: a reasoning cache, after CPU-ARC (2026-11-23)
+
+System 2's checked maths answers become parameterised Python semantic functions, built while the machine is idle and
+checked in the sandbox; a later question is found by template, shape or meaning and answered by running the code.
+Measured on 12 problems and 64 variants (`benchmarks/arc_phase38/`):
+
+| | Result |
+|---|---|
+| Entries built | 12 of 12 (7 in one round, 5 in two); 461 s each, 7.2x the original answer |
+| Same words, other numbers | 24 of 24 right, template, 95 ms, no model; in chat 0.1 s against 20.8 s (usual path) and 85.5 s (System 2) |
+| Other words | 13 of 14 right; 6.9 to 10.9 s from the cache |
+| Both changed | 4 of 12 right; the rest go to the models |
+| Near misses answered | 6 of 14 (all wrong) before the contrast words and the direct System 1 question; 0 of 14 after |
+| Compiled module | 12 entries in one 28 KB standard-library file; 36 of 36 template-matching questions answered right with no model (78 ms per run as a new process); same answer as the runtime on 76 of 76 |
+
+Details: [assessment](research/reasoning_cache.md), [specification](spec/reasoning_cache_spec.md),
+[decision 028](decisions/028-reasoning-cache-phase38.md).
+
+## Phase 39: two inference engines, and faster graph construction (2026-11-27)
+
+Nafs-Aql runs on ParagonCorp's **Smiley Core** (default) or RantAI's **Peregrine**, chosen per model (System page, `[backend] system1/system2`, `POST /v1/system/backend`). Measured on the shared reference machine, arms interleaved (`benchmarks/engines_phase39/`):
+
+| | Smiley Core | Peregrine |
+|---|---|---|
+| System 1 typical answer (12 pairs) | 0.49 s | 0.53 s (ratio 0.97, p = 0.77) |
+| System 1 reading / writing | 67 / 17.0 tok/s | 88 / 14.9 tok/s |
+| System 2 typical answer (9 pairs) | 51.2 s | 62.7 s (Smiley faster 9/9, p = 0.004) |
+| 4 users, System 1, total | 31.6 tok/s | 39.4 tok/s |
+| Embeddings | 1x | 1.41x, cosine >= 0.9996 to Smiley's |
+| Graph, 4 passages at once (+ schema on Peregrine) | 1.63x the old setting, identical graph | 2.5x the old setting, 12/12 replies parsed |
+
+Correctness: 42 of 42 engine-level answers right on both. End to end through the gateway (8 questions in Auto mode, 3 selections, rotating order): 7 of 7 checkable answers checked on all three; Smiley Core 52 s in total with no escalation, Peregrine 179 s and the mixed pair 254 s, each with 2 escalations (a single small run: the gap is whose quick draft happened to pass). Details: [assessment](research/peregrine_assessment.md), [decision 029](decisions/029-two-engines-phase39.md).
+
 ## The numbers at a glance (moved from the README, Phase 25)
 
 Measured on one 4-core Intel i3-8100 with no GPU, shared with other work, so absolute speeds are lower bounds. Every figure comes from a stored run in [`benchmarks/`](../benchmarks/).

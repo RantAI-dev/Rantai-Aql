@@ -1,5 +1,5 @@
 //! nafs-memory: the Context Manager (FR-003, FR-060, IF-010).
-use chrono::Utc;
+use nafs_types::{now_utc, Rfc3339Ext};
 use nafs_types::{ChatReply, DecisionRecord, Message, NafsError, Result, TraceRecord};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use time::Duration;
 use uuid::Uuid;
 
 pub mod files;
@@ -275,7 +276,7 @@ impl Store {
         title_hint: &str,
         room_id: Option<Uuid>,
     ) -> Result<Uuid> {
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc().to_rfc3339();
         let c = self.db();
         if let Some(id) = id {
             let exists: Option<String> = c
@@ -309,7 +310,7 @@ impl Store {
         content: &str,
         reply_id: Option<Uuid>,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc().to_rfc3339();
         let c = self.db();
         let tx = c.unchecked_transaction().map_err(st)?;
         tx.execute("INSERT INTO messages (conversation_id,role,content,reply_id,created_at) VALUES (?1,?2,?3,?4,?5)",
@@ -393,6 +394,121 @@ impl Store {
         })
     }
 
+    /// Phase 35: keep the first `keep` messages of a conversation and delete the rest, with the replies those
+    /// messages point at. This is what "edit and send again" and "write the answer again" do: the conversation goes
+    /// back to the point before the message, and continues from there. Returns the number of messages removed. A
+    /// room's conversation is shared by several people and is never rewound.
+    pub fn rewind_conversation(&self, id: Uuid, keep: usize) -> Result<usize> {
+        self.rewindable(id)?;
+        let c = self.db();
+        let tx = c.unchecked_transaction().map_err(st)?;
+        let n = Self::rewind_tx(&tx, id, keep)?;
+        tx.commit().map_err(st)?;
+        Ok(n)
+    }
+
+    /// Whether a conversation may be rewound: it exists and is not a room's. Asked before an answer is generated,
+    /// so that a request that cannot be honoured is refused before any work is done.
+    pub fn rewindable(&self, id: Uuid) -> Result<()> {
+        let in_room: bool = self
+            .db()
+            .query_row(
+                "SELECT room_id IS NOT NULL FROM conversations WHERE id=?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(st)?
+            .ok_or_else(|| NafsError::NotFound(format!("conversation {id}")))?;
+        if in_room {
+            return Err(NafsError::BadRequest(
+                "a room's conversation cannot be rewound".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The rewind itself. Everything a removed reply left elsewhere goes with it (its routing decision and audit,
+    /// feedback, reviews, preference pairs, its entry in the memory of checked answers), and so does what the
+    /// removed turns left in the recall memory: an edited question must not be recalled in its old wording.
+    fn rewind_tx(tx: &rusqlite::Transaction, id: Uuid, keep: usize) -> Result<usize> {
+        let conv = id.to_string();
+        // The first message to go: the one after the `keep` oldest.
+        let first: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, created_at FROM messages WHERE conversation_id=?1 ORDER BY id LIMIT 1 OFFSET ?2",
+                params![conv, keep as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(st)?;
+        let Some((first, since)) = first else {
+            return Ok(0);
+        };
+        let replies: Vec<(String, String)> = {
+            let mut s = tx
+                .prepare("SELECT id, json FROM replies WHERE id IN (SELECT reply_id FROM messages WHERE conversation_id=?1 AND id>=?2 AND reply_id IS NOT NULL)")
+                .map_err(st)?;
+            let it = s
+                .query_map(params![conv, first], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(st)?;
+            it.collect::<std::result::Result<Vec<_>, _>>().map_err(st)?
+        };
+        for (rid, json) in &replies {
+            Self::purge_reply_tx(tx, rid, json)?;
+            tx.execute("DELETE FROM replies WHERE id=?1", params![rid])
+                .map_err(st)?;
+        }
+        // Recall entries carry no reply: the turns and windows written since the first removed message go.
+        tx.execute(
+            "DELETE FROM episodes WHERE conversation_id=?1 AND created_at>=?2",
+            params![conv, since],
+        )
+        .map_err(st)?;
+        let n = tx
+            .execute(
+                "DELETE FROM messages WHERE conversation_id=?1 AND id>=?2",
+                params![conv, first],
+            )
+            .map_err(st)?;
+        Ok(n)
+    }
+
+    /// Store one finished turn: the question and its answer, in one transaction. With `rewind`, the conversation
+    /// first goes back to its first `rewind` messages in the same transaction, so that an answer that was never
+    /// produced (the model was down, the person pressed Stop) costs nothing that was stored before.
+    pub fn append_turn(
+        &self,
+        conv: Uuid,
+        rewind: Option<usize>,
+        user: &str,
+        assistant: &str,
+        reply_id: Uuid,
+    ) -> Result<()> {
+        let now = now_utc().to_rfc3339();
+        let c = self.db();
+        let tx = c.unchecked_transaction().map_err(st)?;
+        if let Some(keep) = rewind {
+            Self::rewind_tx(&tx, conv, keep)?;
+        }
+        tx.execute(
+            "INSERT INTO messages (conversation_id,role,content,reply_id,created_at) VALUES (?1,'user',?2,NULL,?3)",
+            params![conv.to_string(), user, now],
+        )
+        .map_err(st)?;
+        tx.execute(
+            "INSERT INTO messages (conversation_id,role,content,reply_id,created_at) VALUES (?1,'assistant',?2,?3,?4)",
+            params![conv.to_string(), assistant, reply_id.to_string(), now],
+        )
+        .map_err(st)?;
+        tx.execute(
+            "UPDATE conversations SET updated_at=?2 WHERE id=?1",
+            params![conv.to_string(), now],
+        )
+        .map_err(st)?;
+        tx.commit().map_err(st)
+    }
+
     pub fn rename_conversation(&self, id: Uuid, title: &str) -> Result<()> {
         self.db()
             .execute(
@@ -426,7 +542,7 @@ impl Store {
         let tag: i64 = if lab { 2 } else { ephemeral as i64 };
         let json = serde_json::to_string(reply).map_err(st)?;
         let decision = serde_json::to_string(&reply.decision).map_err(st)?;
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc().to_rfc3339();
         let c = self.db();
         let tx = c.unchecked_transaction().map_err(st)?;
         tx.execute("INSERT OR REPLACE INTO replies (id,conversation_id,created_at,domain,mode,assurance,escalated,wall_ms,ttft_ms,rule,backend,audit,ephemeral,json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
@@ -440,6 +556,44 @@ impl Store {
         )
         .map_err(st)?;
         tx.commit().map_err(st)
+    }
+
+    /// Phase 38: a stored reply with the question it answered (the user message just before it in its conversation),
+    /// for building a reasoning-cache entry from it.
+    pub fn reply_with_question(&self, id: &str) -> Result<Value> {
+        let c = self.db();
+        let (json, conv): (String, Option<String>) = c
+            .query_row(
+                "SELECT json, conversation_id FROM replies WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(st)?
+            .ok_or_else(|| NafsError::NotFound(format!("reply {id}")))?;
+        let reply: Value = serde_json::from_str(&json).map_err(st)?;
+        let question: Option<String> = match conv {
+            Some(cv) => c
+                .query_row(
+                    "SELECT content FROM messages WHERE conversation_id=?1 AND role='user' AND id < (SELECT id FROM messages WHERE reply_id=?2) ORDER BY id DESC LIMIT 1",
+                    params![cv, id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(st)?,
+            None => None,
+        };
+        let question = question.ok_or_else(|| {
+            NafsError::BadRequest(format!(
+                "reply {id} has no stored question (it was private)"
+            ))
+        })?;
+        Ok(serde_json::json!({
+            "question": question,
+            "answer": reply["message"]["content"],
+            "reasoning": reply["reasoning"],
+            "domain": reply["domain"],
+        }))
     }
 
     pub fn get_decision(&self, id: Uuid) -> Result<DecisionRecord> {
@@ -486,7 +640,7 @@ impl Store {
         }
         let id = Uuid::new_v4();
         let conv = Uuid::new_v4();
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc().to_rfc3339();
         let mut c = self.db();
         let names: Vec<String> = {
             let mut s = c.prepare("SELECT name FROM rooms").map_err(st)?;
@@ -622,6 +776,33 @@ impl Store {
         tx.commit().map_err(st)?;
         Ok(report)
     }
+    /// Delete what one reply left outside the `replies` table: its routing decision and audit, feedback, reviews,
+    /// preference pairs and its entry in the memory of checked answers. Returns the memory entries removed.
+    fn purge_reply_tx(tx: &rusqlite::Transaction, rid: &str, json: &str) -> Result<i64> {
+        let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        let did = v["decision"]["decision_id"]
+            .as_str()
+            .or_else(|| v["decision_id"].as_str())
+            .map(str::to_string);
+        if let Some(d) = did {
+            tx.execute("DELETE FROM audits WHERE decision_id=?1", params![d])
+                .map_err(st)?;
+            tx.execute("DELETE FROM decisions WHERE id=?1", params![d])
+                .map_err(st)?;
+        }
+        tx.execute("DELETE FROM feedback WHERE reply_id=?1", params![rid])
+            .map_err(st)?;
+        tx.execute("DELETE FROM reviews WHERE reply_id=?1", params![rid])
+            .map_err(st)?;
+        tx.execute(
+            "DELETE FROM preferences WHERE fast_reply_id=?1 OR slow_reply_id=?1",
+            params![rid],
+        )
+        .map_err(st)?;
+        Ok(tx
+            .execute("DELETE FROM memory_index WHERE reply_id=?1", params![rid])
+            .map_err(st)? as i64)
+    }
     fn purge_tx(
         tx: &rusqlite::Transaction,
         conv: Uuid,
@@ -639,29 +820,7 @@ impl Store {
         };
         let mut report = RoomPurge::default();
         for (rid, json) in &replies {
-            let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-            let did = v["decision"]["decision_id"]
-                .as_str()
-                .or_else(|| v["decision_id"].as_str())
-                .map(str::to_string);
-            if let Some(d) = did {
-                tx.execute("DELETE FROM audits WHERE decision_id=?1", params![d])
-                    .map_err(st)?;
-                tx.execute("DELETE FROM decisions WHERE id=?1", params![d])
-                    .map_err(st)?;
-            }
-            tx.execute("DELETE FROM feedback WHERE reply_id=?1", params![rid])
-                .map_err(st)?;
-            tx.execute("DELETE FROM reviews WHERE reply_id=?1", params![rid])
-                .map_err(st)?;
-            tx.execute(
-                "DELETE FROM preferences WHERE fast_reply_id=?1 OR slow_reply_id=?1",
-                params![rid],
-            )
-            .map_err(st)?;
-            report.memory_entries += tx
-                .execute("DELETE FROM memory_index WHERE reply_id=?1", params![rid])
-                .map_err(st)? as i64;
+            report.memory_entries += Self::purge_reply_tx(tx, rid, json)?;
         }
         report.memory_entries += tx
             .execute(
@@ -697,8 +856,17 @@ impl Store {
 
     pub fn save_run(&self, kind: &str, id: Uuid, status: &str, json: &Value) -> Result<()> {
         self.db().execute("INSERT INTO runs (id,kind,created_at,status,json) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET status=?4, json=?5",
-            params![id.to_string(), kind, Utc::now().to_rfc3339(), status, json.to_string()]).map_err(st)?;
+            params![id.to_string(), kind, now_utc().to_rfc3339(), status, json.to_string()]).map_err(st)?;
         Ok(())
+    }
+    /// Keep the newest `keep` runs of one kind and delete the older ones. Returns how many were deleted.
+    pub fn prune_runs(&self, kind: &str, keep: i64) -> Result<usize> {
+        self.db()
+            .execute(
+                "DELETE FROM runs WHERE kind=?1 AND id NOT IN (SELECT id FROM runs WHERE kind=?1 ORDER BY created_at DESC LIMIT ?2)",
+                params![kind, keep.max(0)],
+            )
+            .map_err(st)
     }
     pub fn get_run(&self, id: Uuid) -> Result<Value> {
         let c = self.db();
@@ -744,7 +912,7 @@ impl Store {
         let id = Uuid::new_v4();
         self.db().execute(
             "INSERT INTO audits (id,decision_id,created_at,status,domain,request_json,kept_answer,kept_assurance,e1_hat,features_json) VALUES (?1,?2,?3,'pending',?4,?5,?6,?7,?8,?9)",
-            params![id.to_string(), decision_id.to_string(), Utc::now().to_rfc3339(), domain, request.to_string(), kept_answer, kept_assurance, e1_hat as f64, features.to_string()],
+            params![id.to_string(), decision_id.to_string(), now_utc().to_rfc3339(), domain, request.to_string(), kept_answer, kept_assurance, e1_hat as f64, features.to_string()],
         ).map_err(st)?;
         Ok(id)
     }
@@ -778,7 +946,7 @@ impl Store {
     ) -> Result<()> {
         self.db().execute(
             "UPDATE audits SET status=?2, slow_answer=?3, kept_correct=?4, slow_correct=?5, agreement=?6, judge_v=?7, wall_ms=?8, completed_at=?9, error=?10 WHERE id=?1",
-            params![id.to_string(), status, slow_answer, kept_correct, slow_correct, agreement.map(|x| x as f64), judge_v.map(|x| x as f64), wall_ms as i64, Utc::now().to_rfc3339(), error],
+            params![id.to_string(), status, slow_answer, kept_correct, slow_correct, agreement.map(|x| x as f64), judge_v.map(|x| x as f64), wall_ms as i64, now_utc().to_rfc3339(), error],
         ).map_err(st)?;
         Ok(())
     }
@@ -1053,7 +1221,7 @@ impl Store {
         hours: i64,
         include_lab: bool,
     ) -> Result<Vec<(String, u64, Vec<nafs_types::StageTiming>)>> {
-        let cutoff = (Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let cutoff = (now_utc() - Duration::hours(hours)).to_rfc3339();
         let c = self.db();
         let mut s = c
             .prepare("SELECT mode, wall_ms, json FROM replies WHERE created_at >= ?1 AND (?2 OR ephemeral < 2) ORDER BY created_at DESC LIMIT 5000")
@@ -1081,7 +1249,7 @@ impl Store {
 
     /// Live replies (lab traffic excluded) created in the last `minutes`: (mode, wall_ms, escalated, verifier passed, verifier exact).
     pub fn recent_window(&self, minutes: i64) -> Result<Vec<RecentRow>> {
-        let cutoff = (Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        let cutoff = (now_utc() - Duration::minutes(minutes)).to_rfc3339();
         let c = self.db();
         let mut s = c
             .prepare("SELECT mode, wall_ms, escalated, json FROM replies WHERE created_at >= ?1 AND ephemeral < 2")
@@ -1125,7 +1293,7 @@ impl Store {
     ) -> Result<()> {
         self.db().execute(
             "INSERT OR REPLACE INTO memory_index (reply_id, conversation_id, created_at, domain, question, answer, verifier) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![reply_id.to_string(), conv.to_string(), Utc::now().to_rfc3339(), domain, question, answer, verifier],
+            params![reply_id.to_string(), conv.to_string(), now_utc().to_rfc3339(), domain, question, answer, verifier],
         ).map_err(st)?;
         Ok(())
     }
@@ -1222,7 +1390,7 @@ impl Store {
         let id = Uuid::new_v4();
         c.execute(
             "INSERT INTO preferences (id,created_at,domain,prompt,fast_reply_id,slow_reply_id,preferred,fast_wall_ms,slow_wall_ms,note) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![id.to_string(), Utc::now().to_rfc3339(), domain, prompt, fast_reply.to_string(), slow_reply.to_string(), preferred, fw, sw, clip(note)],
+            params![id.to_string(), now_utc().to_rfc3339(), domain, prompt, fast_reply.to_string(), slow_reply.to_string(), preferred, fw, sw, clip(note)],
         ).map_err(st)?;
         Ok(id)
     }
@@ -1304,7 +1472,7 @@ impl Store {
             "INSERT INTO feedback (reply_id, created_at, rating, note) VALUES (?1, ?2, ?3, ?4)",
             params![
                 reply_id.to_string(),
-                Utc::now().to_rfc3339(),
+                now_utc().to_rfc3339(),
                 rating.signum(),
                 clip(note)
             ],
@@ -1335,7 +1503,7 @@ impl Store {
         }
         c.execute(
             "INSERT INTO reviews (reply_id, decision, reviewer, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(reply_id) DO UPDATE SET decision=?2, reviewer=?3, note=?4, created_at=?5",
-            params![reply_id.to_string(), if approved { "approved" } else { "rejected" }, reviewer, clip(note), Utc::now().to_rfc3339()],
+            params![reply_id.to_string(), if approved { "approved" } else { "rejected" }, reviewer, clip(note), now_utc().to_rfc3339()],
         ).map_err(st)?;
         Ok(())
     }
@@ -1433,8 +1601,7 @@ impl Store {
     /// plus evaluation replies older than that. Returns the number of conversations removed.
     pub fn purge_older_than(&self, days: u32) -> Result<usize> {
         // Clamped so that an absurd value cannot overflow the date arithmetic.
-        let cutoff =
-            (Utc::now() - chrono::Duration::days(i64::from(days.min(36_500)))).to_rfc3339();
+        let cutoff = (now_utc() - Duration::days(i64::from(days.min(36_500)))).to_rfc3339();
         let mut conn = self.db();
         let c = conn.transaction().map_err(st)?;
         // The recall memory of a conversation is deleted with it; notes belong to no conversation and stay.
@@ -1539,13 +1706,111 @@ mod tests {
             d,
         )
     }
+
+    /// The rewind and the new turn are one step, and what the removed answer left elsewhere goes with it.
+    #[test]
+    fn a_turn_replaces_the_tail_in_one_step_and_takes_what_the_tail_left() {
+        let (s, dir) = tmp_store();
+        let c = s.ensure_conversation(None, "first question", None).unwrap();
+        let (r1, r2, r3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        s.append_turn(c, None, "first question", "first answer", r1)
+            .unwrap();
+        s.append_turn(c, None, "my code is 4417", "noted", r2)
+            .unwrap();
+        let now = now_utc().to_rfc3339();
+        let count = |sql: &str| -> i64 { s.db().query_row(sql, [], |r| r.get(0)).unwrap() };
+        {
+            let db = s.db();
+            for (rid, did) in [(r1, "d1"), (r2, "d2")] {
+                db.execute(
+                    "INSERT INTO replies (id,conversation_id,created_at,json) VALUES (?1,?2,?3,?4)",
+                    params![
+                        rid.to_string(),
+                        c.to_string(),
+                        now,
+                        json!({"decision": {"decision_id": did}}).to_string()
+                    ],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO decisions (id,created_at,json) VALUES (?1,?2,'{}')",
+                    params![did, now],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO memory_index (reply_id,conversation_id,created_at,question,answer) VALUES (?1,?2,?3,'q','a')",
+                    params![rid.to_string(), c.to_string(), now],
+                )
+                .unwrap();
+            }
+            // What the recall memory holds of the second turn (written after it, as the service does).
+            db.execute(
+                "INSERT INTO episodes (id,conversation_id,created_at,kind,text,importance) VALUES ('e2',?1,?2,'turn','my code is 4417',0.5)",
+                params![c.to_string(), now],
+            )
+            .unwrap();
+        }
+        // The second question is edited and answered again.
+        s.append_turn(c, Some(2), "my code is 9", "noted", r3)
+            .unwrap();
+        let h = s.history(c).unwrap();
+        assert_eq!(
+            h.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["first question", "first answer", "my code is 9", "noted"]
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM replies"), 1, "the old reply");
+        assert_eq!(count("SELECT COUNT(*) FROM decisions"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM memory_index"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM episodes"), 0, "old wording");
+        // Old runs are pruned by kind, newest kept.
+        for i in 0..5 {
+            s.save_run("agent", Uuid::new_v4(), "completed", &json!({ "n": i }))
+                .unwrap();
+        }
+        s.save_run("eval", Uuid::new_v4(), "completed", &json!({}))
+            .unwrap();
+        assert_eq!(s.prune_runs("agent", 2).unwrap(), 3);
+        assert_eq!(count("SELECT COUNT(*) FROM runs"), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_conversation_can_be_rewound_to_an_earlier_message() {
+        let (s, dir) = tmp_store();
+        let c = s.ensure_conversation(None, "first question", None).unwrap();
+        for (role, text) in [
+            ("user", "first question"),
+            ("assistant", "first answer"),
+            ("user", "second question"),
+            ("assistant", "second answer"),
+        ] {
+            s.append_message(c, role, text, None).unwrap();
+        }
+        // Back to before the second question: the first exchange stays.
+        assert_eq!(s.rewind_conversation(c, 2).unwrap(), 2);
+        let h = s.history(c).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[1].content, "first answer");
+        // Nothing beyond the end to remove; rewinding to the start empties it; an unknown conversation is an error.
+        assert_eq!(s.rewind_conversation(c, 9).unwrap(), 0);
+        assert_eq!(s.rewind_conversation(c, 0).unwrap(), 2);
+        assert!(s.history(c).unwrap().is_empty());
+        assert!(s.rewind_conversation(Uuid::new_v4(), 0).is_err());
+        // A room's conversation is shared and is never rewound.
+        let room = Uuid::new_v4();
+        let rc = s.ensure_conversation(None, "room", Some(room)).unwrap();
+        s.append_message(rc, "user", "hello", None).unwrap();
+        assert!(s.rewind_conversation(rc, 0).is_err());
+        assert_eq!(s.history(rc).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
     fn fake_reply(st: &Store, conv: Uuid, assurance: &str, mode: &str) -> Uuid {
         let id = Uuid::new_v4();
         st.append_message(conv, "user", "What is patience?", None)
             .unwrap();
         st.conn.lock().unwrap().execute(
             "INSERT INTO replies (id,conversation_id,created_at,domain,mode,assurance,escalated,wall_ms,rule,backend,audit,ephemeral,json) VALUES (?1,?2,?3,'open',?4,?5,0,1,'fixed','llama',0,0,'{}')",
-            params![id.to_string(), conv.to_string(), Utc::now().to_rfc3339(), mode, assurance]).unwrap();
+            params![id.to_string(), conv.to_string(), now_utc().to_rfc3339(), mode, assurance]).unwrap();
         st.append_message(conv, "assistant", "Patience is steadfastness.", Some(id))
             .unwrap();
         id

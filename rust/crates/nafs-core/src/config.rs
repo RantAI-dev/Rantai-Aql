@@ -46,8 +46,18 @@ pub struct Config {
     /// Knowledge Base (Phase 20, FR-K*): documents in SurrealDB, searched and used in chat.
     #[serde(default)]
     pub knowledge: KnowledgeCfg,
+    /// Reasoning cache (Phase 38, after CPU-ARC): System 2's answers kept as code that System 1 can run again.
+    #[serde(default)]
+    pub arc: ArcCfg,
     #[serde(skip)]
     pub hash: String,
+    /// Phase 35: things in the file that are not wrong enough to refuse it but that the person should know: keys
+    /// this version does not know (they are ignored), and options the active engine cannot honour.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+    /// The part of `warnings` that does not depend on the active engine: unknown keys and unusual values.
+    #[serde(skip)]
+    pub key_warnings: Vec<String>,
 }
 
 /// `[knowledge]` (IF-K02): the SurrealDB connection, the upload limits and the chunker's settings.
@@ -110,6 +120,13 @@ pub struct KnowledgeCfg {
     /// Knowledge graph (Phase 3): the OpenAI-compatible server and model that extract entities and relations; empty
     /// turns the graph off.
     pub graph_llm_url: String,
+    /// Phase 39: passages extracted at once while building the graph (1 = one at a time). Pays off on an engine that
+    /// batches requests (Peregrine, llama.cpp).
+    #[serde(default = "d_one")]
+    pub graph_concurrency: usize,
+    /// Phase 39: constrain the extraction reply to its JSON Schema (`response_format`) on engines that support it.
+    #[serde(default)]
+    pub graph_constrain: bool,
     pub graph_model: String,
     pub graph_max_tokens: usize,
     /// Entities of one type whose name vectors are at least this similar are merged.
@@ -211,6 +228,8 @@ impl Default for KnowledgeCfg {
             vector_cache_mb: 0,
             rag_lexical_rescue: 10.0,
             graph_llm_url: String::new(),
+            graph_concurrency: 1,
+            graph_constrain: false,
             graph_model: "system1".into(),
             graph_max_tokens: 400,
             entity_merge_similarity: 0.92,
@@ -546,6 +565,9 @@ impl Default for ContextCfg {
 pub struct ShadowCfg {
     /// After a reply, while nothing else runs, the model that did not answer reads the conversation so far.
     pub between_turns: bool,
+    /// Between turns, the model that answered reads the conversation as well, and first (Phase 34): the next turn
+    /// replays its reply without the reasoning block it was generated after, so its own cache stops matching there.
+    pub answering_model: bool,
     /// Wait this long after a reply, with no request in flight, before starting.
     pub idle_delay_ms: u64,
     /// While the quick model drafts, the reasoning model reads the same prompt (both share the cores).
@@ -562,10 +584,82 @@ impl Default for ShadowCfg {
         // 2.0 s with the same right answers (42/50 both layouts); a shadow during the draft slowed every draft by 75 %.
         Self {
             between_turns: true,
+            answering_model: true,
             idle_delay_ms: 1500,
             at_arrival: false,
             arrival_duty: 0.25,
             stable_prefix: true,
+        }
+    }
+}
+
+/// The reasoning cache (Phase 38, after CPU-ARC, arXiv 2611.09891): an answer System 2 reasoned out is turned, while
+/// the machine is idle, into Python functions with the question's values as parameters. A later question that is the
+/// same problem in other words or with other numbers is answered by running that code on CPU, after System 1 (or the
+/// stored template) has read the new values out of it. A miss, an error or a failed check falls through to the models.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArcCfg {
+    pub enabled: bool,
+    /// Answer from trusted entries. Off: entries are still built and compared, never served.
+    pub serve: bool,
+    /// Build entries from System 2's answers while no request is in flight.
+    pub build: bool,
+    /// Where `cache.json`, the build queue and the compiled module are kept.
+    pub dir: String,
+    /// Kinds of question that are cached ("math", "structured", "factual", "code", "open").
+    pub domains: Vec<String>,
+    /// Assurance a System 2 answer needs before it is built into an entry ("verified", "consensus", "unverified").
+    pub admit: Vec<String>,
+    /// Agreements with the models' own answers on live traffic before an entry is served (0: serve once built).
+    pub trust_after: u32,
+    /// Lowest meaning-vector similarity at which an entry can ever be used.
+    pub min_similarity: f64,
+    /// Similarity an entry needs before it has agreed at a lower one (each entry learns its own floor).
+    pub serve_similarity: f64,
+    /// Similarity at which a `do()` description reuses another entry's function.
+    pub link_similarity: f64,
+    /// Let System 1 read the values when the template and the shape do not match.
+    pub model_extraction: bool,
+    /// On the meaning tier, ask System 1 first whether the question asks for the same quantity as the entry's.
+    pub same_check: bool,
+    /// Builder rounds per entry (each failed check is fed back).
+    pub build_rounds: u32,
+    pub build_thinking_budget: u32,
+    pub build_max_tokens: u32,
+    /// How much of System 2's reasoning (its end) the builder reads.
+    pub build_reasoning_chars: usize,
+    /// Seconds between looks at the build queue.
+    pub poll_s: u64,
+    pub queue_cap: usize,
+    /// Entries kept; past it the least used one goes.
+    pub max_entries: usize,
+    /// Seconds one run of an entry may take in the sandbox.
+    pub run_timeout_s: u64,
+}
+impl Default for ArcCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            serve: true,
+            build: true,
+            dir: "data/arc".into(),
+            domains: vec!["math".into()],
+            admit: vec!["verified".into(), "consensus".into()],
+            trust_after: 2,
+            min_similarity: 0.80,
+            serve_similarity: 0.85,
+            link_similarity: 0.80,
+            model_extraction: true,
+            same_check: true,
+            build_rounds: 3,
+            build_thinking_budget: 1024,
+            build_max_tokens: 3072,
+            build_reasoning_chars: 2500,
+            poll_s: 20,
+            queue_cap: 64,
+            max_entries: 500,
+            run_timeout_s: 10,
         }
     }
 }
@@ -657,6 +751,9 @@ pub struct AssistantCfg {
     #[serde(default = "d_true")]
     pub visual_hints: bool,
 }
+fn d_one() -> usize {
+    1
+}
 fn d_profile() -> String {
     "A".into()
 }
@@ -664,6 +761,32 @@ fn d_profile() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendSelect {
     pub active: String,
+    /// Phase 39: the engine that serves System 1 when it is not `active` (a name under `[backends]`). With
+    /// `system2` this lets the quick and the reasoning model run on different engines, e.g. System 1 on Peregrine
+    /// and System 2 on Smiley Core. The pair is then named `"<system1>/<system2>"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system1: Option<String>,
+    /// Phase 39: the engine that serves System 2 when it is not `active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system2: Option<String>,
+}
+
+/// Phase 39: a selection names one engine (`"smiley"`) or one per role (`"peregrine/smiley"`: System 1 on the first,
+/// System 2 on the second). Returns (System 1 engine, System 2 engine).
+pub fn split_selection(name: &str) -> (String, String) {
+    match name.split_once('/') {
+        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+        None => (name.trim().to_string(), name.trim().to_string()),
+    }
+}
+
+/// Phase 39: the name of the selection that runs System 1 on `s1` and System 2 on `s2` (one name when they agree).
+pub fn join_selection(s1: &str, s2: &str) -> String {
+    if s1 == s2 {
+        s1.to_string()
+    } else {
+        format!("{s1}/{s2}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1204,7 +1327,23 @@ impl Config {
             cfg.server.bind = b;
         }
         if let Ok(b) = std::env::var("NAFS_BACKEND") {
-            cfg.backend.active = b;
+            // `NAFS_BACKEND=peregrine/smiley` chooses one engine per role; a plain name clears the per-role choices.
+            let (a, c) = split_selection(&b);
+            if a == c {
+                cfg.backend.active = a;
+                cfg.backend.system1 = None;
+                cfg.backend.system2 = None;
+            } else {
+                cfg.backend.active = a.clone();
+                cfg.backend.system1 = Some(a);
+                cfg.backend.system2 = Some(c);
+            }
+        }
+        if let Ok(b) = std::env::var("NAFS_BACKEND_SYSTEM1") {
+            cfg.backend.system1 = Some(b);
+        }
+        if let Ok(b) = std::env::var("NAFS_BACKEND_SYSTEM2") {
+            cfg.backend.system2 = Some(b);
         }
         // A test gateway can point at its own SurrealDB without editing the file.
         if let Ok(u) = std::env::var("NAFS_KB_URL") {
@@ -1216,6 +1355,36 @@ impl Config {
                 cfg.backend.active
             )));
         }
+        for (key, v) in [
+            ("backend.system1", &cfg.backend.system1),
+            ("backend.system2", &cfg.backend.system2),
+        ] {
+            if let Some(n) = v {
+                if !cfg.backends.contains_key(n) {
+                    return Err(NafsError::Config(format!(
+                        "{key} = '{n}' is not defined under [backends]"
+                    )));
+                }
+            }
+        }
+        // Phase 35: a value outside what the program understands stops the start, with the key and what is allowed;
+        // before, a mistyped name was read as its default and a count of zero as "never".
+        let problems = cfg.problems();
+        if !problems.is_empty() {
+            return Err(NafsError::Config(format!(
+                "{path}: {}",
+                problems.join("; ")
+            )));
+        }
+        cfg.key_warnings = unknown_keys(&raw, &cfg)
+            .into_iter()
+            .map(|k| {
+                format!("{k} is not a setting of this version and is ignored (check the spelling)")
+            })
+            .collect();
+        cfg.key_warnings.extend(cfg.unusual_values());
+        cfg.warnings = cfg.key_warnings.clone();
+        cfg.warnings.extend(cfg.inactive_options());
         let mut h = Sha256::new();
         h.update(raw.as_bytes());
         cfg.hash = h
@@ -1226,6 +1395,163 @@ impl Config {
             .collect();
         Ok(cfg)
     }
+    /// Values the program cannot run with, each as "key = value: what is allowed".
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut one_of = |key: &str, value: &str, allowed: &[&str]| {
+            if !allowed.contains(&value) {
+                out.push(format!(
+                    "{key} = \"{value}\": must be one of {}",
+                    allowed
+                        .iter()
+                        .map(|a| format!("\"{a}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        };
+        one_of(
+            "gate.mode",
+            &self.gate.mode,
+            &["fixed", "calibrated", "budget"],
+        );
+        one_of(
+            "gate.on_unknown",
+            &self.gate.on_unknown,
+            &["escalate", "keep"],
+        );
+        one_of(
+            "deliberation.repair_policy",
+            &self.deliberation.repair_policy,
+            &["best", "last"],
+        );
+        one_of(
+            "deliberation.adaptive_exit.exit_rule",
+            &self.deliberation.adaptive_exit.exit_rule,
+            &["consistency", "posterior"],
+        );
+        // The code agent's settings are checked only where they are used: a switched-off feature never stops a start.
+        let h = &self.harness;
+        if h.code_agent_enabled {
+            one_of("harness.model", &h.model, &["system1", "system2"]);
+        }
+        one_of(
+            "knowledge.fusion",
+            &self.knowledge.fusion,
+            &["rrf", "convex"],
+        );
+        let mut range = |key: &str, value: f64, lo: f64, hi: f64| {
+            if !(lo..=hi).contains(&value) {
+                out.push(format!("{key} = {value}: must be from {lo} to {hi}"));
+            }
+        };
+        range(
+            "gate.lambda_default",
+            self.gate.lambda_default as f64,
+            0.0,
+            1.0,
+        );
+        range(
+            "gate.escalation_budget",
+            self.gate.escalation_budget as f64,
+            0.0,
+            1.0,
+        );
+        if h.code_agent_enabled {
+            range("harness.max_steps", h.max_steps as f64, 1.0, 12.0);
+            range("harness.wall_clock_s", h.wall_clock_s as f64, 10.0, 7200.0);
+            range(
+                "harness.step_max_tokens",
+                h.step_max_tokens as f64,
+                32.0,
+                8192.0,
+            );
+            range(
+                "harness.compact_at_tokens",
+                h.compact_at_tokens as f64,
+                256.0,
+                1_000_000.0,
+            );
+            if h.cascade {
+                range(
+                    "harness.cascade_samples",
+                    h.cascade_samples as f64,
+                    1.0,
+                    4.0,
+                );
+            }
+        }
+        range(
+            "server.max_prompt_tokens",
+            self.server.max_prompt_tokens as f64,
+            64.0,
+            1_000_000.0,
+        );
+        out
+    }
+
+    /// Values the program runs with but reads in a way their writer may not expect. These worked before the checks
+    /// existed, so they are said, not refused.
+    pub fn unusual_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, b) in &self.backends {
+            if !["llama", "vllm", "smiley", "peregrine"].contains(&b.kind.as_str()) {
+                out.push(format!("backends.{name}.kind = \"{}\" is not \"llama\", \"vllm\", \"smiley\" or \"peregrine\": it is served as a plain OpenAI-compatible server, without that engine's extras", b.kind));
+            }
+        }
+        if !["system1", "system2"].contains(&self.judge.backend.as_str()) {
+            out.push(format!(
+                "judge.backend = \"{}\" is not \"system1\" or \"system2\": it is read as \"system2\"",
+                self.judge.backend
+            ));
+        }
+        out
+    }
+
+    /// Options that are switched on but that the active engine cannot honour, in words for the person who set them.
+    pub fn inactive_options(&self) -> Vec<String> {
+        self.inactive_options_for(&self.active_selection())
+    }
+
+    /// Phase 39: the selection the service starts with: `backend.active`, or `"<system1>/<system2>"` when
+    /// `backend.system1` / `backend.system2` put the two roles on different engines.
+    pub fn active_selection(&self) -> String {
+        let a = &self.backend.active;
+        join_selection(
+            self.backend.system1.as_deref().unwrap_or(a),
+            self.backend.system2.as_deref().unwrap_or(a),
+        )
+    }
+
+    /// The same for a named engine: the active one can be changed while the service runs.
+    pub fn inactive_options_for(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let (n1, n2) = split_selection(name);
+        let (Some(active), Some(second)) = (self.backends.get(&n1), self.backends.get(&n2)) else {
+            return out;
+        };
+        if active.kind != "llama" || second.kind != "llama" {
+            if self.harness.code_agent_enabled && self.harness.constrain {
+                out.push(format!("harness.constrain is on, but the active engine ({name}) has no constrained sampling: the code agent's replies are parsed as free text"));
+            }
+            if self.deliberation.adaptive_exit.enabled {
+                out.push(format!("deliberation.adaptive_exit is on, but it needs llama-server's raw continuation: it does nothing with the active engine ({name})"));
+            }
+        }
+        if self.harness.code_agent_enabled
+            && self.harness.cascade
+            && self.harness.cascade_samples as usize > active.system1.max_in_flight.max(1)
+        {
+            out.push(format!(
+                "harness.cascade_samples = {} but the quick model of the active engine ({name}) serves {} at a time: the code agent's first step tries {}",
+                self.harness.cascade_samples,
+                active.system1.max_in_flight,
+                active.system1.max_in_flight.max(1)
+            ));
+        }
+        out
+    }
+
     pub fn caps(&self, d: Domain) -> Caps {
         self.deliberation
             .caps
@@ -1242,5 +1568,199 @@ impl Config {
     }
     pub fn delta_c(&self, d: Domain) -> f32 {
         *self.gate.delta_c_s.get(d.as_str()).unwrap_or(&90.0)
+    }
+}
+
+/// Keys of the configuration file that the program does not know, as dotted paths. A key that is misspelt, or left
+/// from another version, is read by nothing; this is how the person finds out.
+pub fn unknown_keys(raw: &str, cfg: &Config) -> Vec<String> {
+    let (Ok(file), Ok(known)) = (
+        toml::from_str::<toml::Value>(raw),
+        toml::Value::try_from(cfg),
+    ) else {
+        return Vec::new();
+    };
+    fn walk(file: &toml::Value, known: &toml::Value, path: &str, out: &mut Vec<String>) {
+        let (Some(f), Some(k)) = (file.as_table(), known.as_table()) else {
+            return;
+        };
+        for (key, v) in f {
+            let p = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match k.get(key) {
+                None => out.push(p),
+                Some(kv) => walk(v, kv, &p, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&file, &known, "", &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shipped(name: &str) -> String {
+        format!("{}/../../../config/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// The configurations in the repository load, hold no unknown key and no value out of range.
+    #[test]
+    fn the_shipped_configurations_load_clean() {
+        for name in [
+            "nafs-aql.sample.toml",
+            "nafs-aql.toml",
+            "nafs-aql.docker.toml",
+        ] {
+            let cfg = Config::load(&shipped(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let unknown: Vec<&String> = cfg
+                .warnings
+                .iter()
+                .filter(|w| w.contains("is not a setting"))
+                .collect();
+            assert!(unknown.is_empty(), "{name}: {unknown:?}");
+            assert!(cfg.problems().is_empty(), "{name}: {:?}", cfg.problems());
+        }
+    }
+
+    #[test]
+    fn a_misspelt_key_is_reported_and_a_bad_value_refused() {
+        let raw = std::fs::read_to_string(shipped("nafs-aql.sample.toml")).unwrap();
+        let dir = std::env::temp_dir().join(format!("nafs-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        // A key that does not exist, in a section that does and at the top level.
+        let typo = raw.replace("[harness]", "[harness]\nmax_step = 3")
+            + "\n[shadows]\nbetween_turns = false\n";
+        let cfg = Config::load(&write("typo.toml", &typo)).unwrap();
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.starts_with("harness.max_step ")),
+            "{:?}",
+            cfg.warnings
+        );
+        assert!(
+            cfg.warnings.iter().any(|w| w.starts_with("shadows ")),
+            "{:?}",
+            cfg.warnings
+        );
+        // A value that names nothing, and a count that would mean "never".
+        for (from, to, key) in [
+            ("model = \"system2\"", "model = \"sytem2\"", "harness.model"),
+            ("max_steps = 6", "max_steps = 0", "harness.max_steps"),
+        ] {
+            // Changed inside [harness] only: the same words appear in other sections.
+            let at = raw
+                .find("[harness]")
+                .expect("the sample has a [harness] section");
+            let (head, tail) = raw.split_at(at);
+            assert!(
+                tail.contains(from),
+                "the sample's [harness] no longer has `{from}`"
+            );
+            let e = Config::load(&write(
+                "bad.toml",
+                &format!("{head}{}", tail.replacen(from, to, 1)),
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains(key), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was served before the checks existed is still served: another kind of server, a judge named loosely, and
+    /// the settings of a feature that is switched off are said or ignored, never a reason to refuse the file.
+    #[test]
+    fn what_worked_before_the_checks_still_loads() {
+        let mut cfg = Config::load(&shipped("nafs-aql.sample.toml")).unwrap();
+        let first = cfg.backends.keys().next().unwrap().clone();
+        cfg.backends.get_mut(&first).unwrap().kind = "openai".into();
+        cfg.judge.backend = "big".into();
+        cfg.harness.code_agent_enabled = false;
+        cfg.harness.max_steps = 0;
+        cfg.harness.cascade_samples = 0;
+        cfg.knowledge.rag_k = 0;
+        assert!(cfg.problems().is_empty(), "{:?}", cfg.problems());
+        let w = cfg.unusual_values();
+        assert!(w.iter().any(|x| x.contains(".kind = \"openai\"")), "{w:?}");
+        assert!(w.iter().any(|x| x.starts_with("judge.backend")), "{w:?}");
+        // Switched on, the same values are refused; the samples only when the first step uses them.
+        cfg.harness.code_agent_enabled = true;
+        cfg.harness.cascade = false;
+        let p = cfg.problems();
+        assert!(
+            p.iter().any(|x| x.starts_with("harness.max_steps")),
+            "{p:?}"
+        );
+        assert!(!p.iter().any(|x| x.contains("cascade_samples")), "{p:?}");
+    }
+
+    /// With the engine that has no constrained sampling and one sample a request, the options that need them say so.
+    #[test]
+    fn options_the_active_engine_cannot_honour_are_named() {
+        let mut cfg = Config::load(&shipped("nafs-aql.sample.toml")).unwrap();
+        cfg.backend.active = "smiley".into();
+        cfg.harness.constrain = true;
+        cfg.harness.cascade = true;
+        cfg.harness.cascade_samples = 4;
+        let w = cfg.inactive_options();
+        assert!(w.iter().any(|x| x.contains("harness.constrain")), "{w:?}");
+        assert!(w.iter().any(|x| x.contains("cascade_samples")), "{w:?}");
+        cfg.backend.active = "llama".into();
+        assert!(!cfg
+            .inactive_options()
+            .iter()
+            .any(|x| x.contains("harness.constrain")));
+    }
+
+    /// Phase 39: each role may run on its own engine; the pair is then named "<system1>/<system2>".
+    #[test]
+    fn roles_can_run_on_different_engines() {
+        assert_eq!(
+            split_selection("smiley"),
+            ("smiley".into(), "smiley".into())
+        );
+        assert_eq!(
+            split_selection("peregrine/smiley"),
+            ("peregrine".into(), "smiley".into())
+        );
+        assert_eq!(join_selection("smiley", "smiley"), "smiley");
+        assert_eq!(join_selection("peregrine", "smiley"), "peregrine/smiley");
+        let mut cfg = Config::load(&shipped("nafs-aql.sample.toml")).unwrap();
+        assert!(
+            cfg.backends.contains_key("peregrine"),
+            "the sample ships the Peregrine engine"
+        );
+        assert_eq!(cfg.backends["peregrine"].kind, "peregrine");
+        assert_eq!(cfg.active_selection(), cfg.backend.active);
+        cfg.backend.system1 = Some("peregrine".into());
+        assert_eq!(
+            cfg.active_selection(),
+            format!("peregrine/{}", cfg.backend.active)
+        );
+        cfg.backend.system2 = Some("peregrine".into());
+        assert_eq!(cfg.active_selection(), "peregrine");
+        // Peregrine has no constrained sampling: the option that needs it is named, also when only one role uses it.
+        cfg.harness.code_agent_enabled = true;
+        cfg.harness.constrain = true;
+        assert!(cfg
+            .inactive_options_for("llama/peregrine")
+            .iter()
+            .any(|x| x.contains("harness.constrain")));
+        assert!(!cfg
+            .inactive_options_for("llama")
+            .iter()
+            .any(|x| x.contains("harness.constrain")));
     }
 }

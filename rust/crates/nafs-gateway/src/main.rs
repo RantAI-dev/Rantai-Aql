@@ -1,5 +1,8 @@
 //! nafs-gateway: the Rust Gateway (IF-001..IF-004, IF-009, NFR-011, NFR-021, NFR-022).
+mod agent_runs;
 mod api;
+mod arc;
+mod docs;
 mod fs;
 mod gates;
 mod kb;
@@ -38,6 +41,9 @@ async fn main() -> anyhow::Result<()> {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
     let cfg = Arc::new(nafs_core::Config::load(&args.config)?);
+    for w in &cfg.warnings {
+        tracing::warn!("configuration: {w}");
+    }
     if args.check {
         let tokens = security::load_tokens(&cfg.server.auth_tokens_env);
         let bind = tokens.as_ref().map_err(|e| e.clone()).and_then(|t| {
@@ -48,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
             )
         });
         let isolation = nafs_verify::sandbox::isolation_available();
-        let report = serde_json::json!({"config": args.config, "config_hash": cfg.hash, "bind": cfg.server.bind, "backend": cfg.backend.active,
+        let report = serde_json::json!({"config": args.config, "config_hash": cfg.hash, "bind": cfg.server.bind, "backend": cfg.active_selection(),
             "auth_tokens": match &tokens { Ok(t) => serde_json::json!(t.len()), Err(e) => serde_json::json!({"error": e}) },
             "bind_policy": match &bind { Ok(_) => serde_json::json!("ok"), Err(e) => serde_json::json!({"error": e}) },
             "sandbox_isolation": isolation, "retention_days": cfg.storage.retention_days});
@@ -90,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
         "Nafs-Aql gateway listening on http://{} (config hash {}, backend '{}')",
         cfg.server.bind,
         cfg.hash,
-        cfg.backend.active
+        cfg.active_selection()
     );
     axum::serve(
         listener,

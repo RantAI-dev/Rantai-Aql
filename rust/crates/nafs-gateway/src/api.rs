@@ -14,7 +14,7 @@ use nafs_memory::Store;
 use nafs_types::{
     ChatRequest, CodeAgentReply, CodeAgentRequest, NafsError, StreamEvent, VerificationInputs,
 };
-use nafs_types::{LockExt, RwLockExt};
+use nafs_types::{LockExt, Rfc3339Ext, RwLockExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -185,8 +185,23 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/eval/runs/{id}/calibrate", post(calibrate))
         .route("/v1/eval/runs/{id}/resume", post(resume_eval))
         .route("/v1/verify", post(verify_adhoc))
+        .route("/v1/arc", get(crate::arc::list))
+        .route("/v1/arc/build", post(crate::arc::build))
+        .route("/v1/arc/try", post(crate::arc::try_question))
+        .route("/v1/arc/compile", post(crate::arc::compile))
+        .route(
+            "/v1/arc/{id}",
+            get(crate::arc::get).delete(crate::arc::delete),
+        )
+        .route("/v1/arc/{id}/status", post(crate::arc::set_status))
         .route("/v1/harness", get(harness_info))
         .route("/v1/harness/code", post(code_agent))
+        .route(
+            "/v1/harness/runs",
+            get(crate::agent_runs::list).post(crate::agent_runs::start),
+        )
+        .route("/v1/harness/runs/{id}", get(crate::agent_runs::get))
+        .route("/v1/harness/runs/{id}/stop", post(crate::agent_runs::stop))
         .route("/v1/judge", post(judge_adhoc))
         .route("/v1/verifiers", get(get_rates))
         .route("/v1/verifiers/runs", get(list_rate_runs).post(start_rates))
@@ -213,6 +228,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/alerts/drill", post(alert_drill))
         .route("/v1/lab/insights", get(lab_insights))
         .route("/v1/bench/protocol", post(start_protocol))
+        .route("/v1/bench/engines", post(start_engine_compare))
         .route("/v1/eval/runs/{id}/export", get(export_run))
         .route("/v1/tazkiya/review", get(review_queue))
         .route("/v1/tazkiya/review/{id}", post(set_review))
@@ -706,7 +722,7 @@ async fn forget_memory(State(s): State<AppState>) -> ApiResult<Json<Value>> {
 }
 /// Merge notes that say the same thing.
 async fn tidy_memory(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    let merged = s.store.consolidate_episodes(chrono::Utc::now())?;
+    let merged = s.store.consolidate_episodes(nafs_types::now_utc())?;
     Ok(Json(
         json!({"merged": merged, "count": s.store.episode_count()?}),
     ))
@@ -879,19 +895,44 @@ async fn start_protocol(
         .into());
     }
     let id = Uuid::new_v4();
-    let base = json!({"run_id": id, "kind": "protocol", "status": "running", "request": req, "created_at": chrono::Utc::now()});
+    let base = json!({"run_id": id, "kind": "protocol", "status": "running", "request": req, "created_at": nafs_types::now_utc().to_rfc3339()});
     s.store.save_run("bench", id, "running", &base)?;
     let (mut guard, cancel) = RunGuard::start(&s, "bench", "protocol", id);
     let progress = progress_saver(&s, "bench", "protocol", id, Duration::from_millis(1500));
     tokio::spawn(async move {
         let mut v = nafs_bench::protocol(guard.s.orch.clone(), req, cancel, progress).await;
         v["run_id"] = json!(id);
-        v["created_at"] = json!(chrono::Utc::now());
+        v["created_at"] = json!(nafs_types::now_utc().to_rfc3339());
         let st = v["status"].as_str().unwrap_or("done").to_string();
         let _ = guard.s.store.save_run("bench", id, &st, &v);
         guard.finish();
     });
     Ok((StatusCode::ACCEPTED, Json(base)))
+}
+/// Phase 39: compare the inference engines (Smiley Core, Peregrine, ...) on System 1 and System 2 directly. The run
+/// is stored with the bench runs (kind "engines") and read at /v1/bench/runs/{id}.
+async fn start_engine_compare(
+    State(s): State<AppState>,
+    Json(req): Json<nafs_bench::engines::EngineCompareRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let id = Uuid::new_v4();
+    let base = json!({"run_id": id, "kind": "engines", "status": "running", "request": req, "created_at": nafs_types::now_utc().to_rfc3339()});
+    s.store.save_run("bench", id, "running", &base)?;
+    let (mut guard, cancel) = RunGuard::start(&s, "bench", "engines", id);
+    let progress = progress_saver(&s, "bench", "engines", id, Duration::from_millis(1500));
+    tokio::spawn(async move {
+        let mut v = nafs_bench::engines::compare(guard.s.orch.clone(), req, cancel, progress).await;
+        v["run_id"] = json!(id);
+        v["created_at"] = base["created_at"].clone();
+        v["finished_at"] = json!(nafs_types::now_utc().to_rfc3339());
+        let st = v["status"].as_str().unwrap_or("done").to_string();
+        let _ = guard.s.store.save_run("bench", id, &st, &v);
+        guard.finish();
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"run_id": id, "kind": "engines", "status": "running"})),
+    ))
 }
 #[derive(Deserialize)]
 struct ExportQ {
@@ -1154,7 +1195,7 @@ impl Drop for RunGuard {
         self.s.cancels.locked().remove(&self.id);
         if !self.finished {
             tracing::error!(run = %self.id, kind = self.kind, "background run stopped without a result");
-            let v = json!({"run_id": self.id, "kind": self.kind, "status": "failed", "error": "the run stopped unexpectedly", "finished_at": chrono::Utc::now()});
+            let v = json!({"run_id": self.id, "kind": self.kind, "status": "failed", "error": "the run stopped unexpectedly", "finished_at": nafs_types::now_utc().to_rfc3339()});
             let _ = self.s.store.save_run(self.table, self.id, "failed", &v);
         }
     }
@@ -1216,7 +1257,7 @@ async fn start_bench(
         .into());
     }
     let id = Uuid::new_v4();
-    let base = json!({"run_id": id, "kind": "bench", "status": "running", "request": req, "created_at": chrono::Utc::now()});
+    let base = json!({"run_id": id, "kind": "bench", "status": "running", "request": req, "created_at": nafs_types::now_utc().to_rfc3339()});
     s.store.save_run("bench", id, "running", &base)?;
     let (mut guard, cancel) = RunGuard::start(&s, "bench", "bench", id);
     let progress = progress_saver(&s, "bench", "bench", id, Duration::from_millis(800));
@@ -1231,7 +1272,7 @@ async fn start_bench(
         v["run_id"] = json!(id);
         v["kind"] = json!("bench");
         v["status"] = json!(status);
-        v["finished_at"] = json!(chrono::Utc::now());
+        v["finished_at"] = json!(nafs_types::now_utc().to_rfc3339());
         let _ = guard.s.store.save_run("bench", id, status, &v);
         guard.finish();
     });
@@ -1330,7 +1371,7 @@ async fn start_eval(
         })
     })?;
     let id = Uuid::new_v4();
-    let base = json!({"run_id": id, "kind": "eval", "status": "running", "request": req, "created_at": chrono::Utc::now(), "progress": {"done": 0, "total": 0}});
+    let base = json!({"run_id": id, "kind": "eval", "status": "running", "request": req, "created_at": nafs_types::now_utc().to_rfc3339(), "progress": {"done": 0, "total": 0}});
     s.store.save_run("eval", id, "running", &base)?;
     spawn_eval(&s, id, req, vec![]);
     Ok((StatusCode::ACCEPTED, Json(base)))
@@ -1358,7 +1399,7 @@ fn spawn_eval(
             Ok(mut v) => {
                 v["run_id"] = json!(id);
                 v["kind"] = json!("eval");
-                v["finished_at"] = json!(chrono::Utc::now());
+                v["finished_at"] = json!(nafs_types::now_utc().to_rfc3339());
                 v
             }
             Err(e) => {
@@ -1435,7 +1476,7 @@ async fn start_rates(
     Json(req): Json<nafs_eval::rates::RatesRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let id = Uuid::new_v4();
-    let base = json!({"run_id": id, "kind": "rates", "status": "running", "request": req, "created_at": chrono::Utc::now(), "progress": {"done": 0, "total": 0}});
+    let base = json!({"run_id": id, "kind": "rates", "status": "running", "request": req, "created_at": nafs_types::now_utc().to_rfc3339(), "progress": {"done": 0, "total": 0}});
     s.store.save_run("rates", id, "running", &base)?;
     let (mut guard, cancel) = RunGuard::start(&s, "rates", "rates", id);
     let progress = progress_saver(&s, "rates", "rates", id, Duration::ZERO);
@@ -1447,7 +1488,7 @@ async fn start_rates(
         );
         v["run_id"] = json!(id);
         v["kind"] = json!("rates");
-        v["finished_at"] = json!(chrono::Utc::now());
+        v["finished_at"] = json!(nafs_types::now_utc().to_rfc3339());
         let _ = guard
             .s
             .store
@@ -1693,14 +1734,18 @@ async fn self_model(State(s): State<AppState>) -> ApiResult<Json<Value>> {
 async fn system(State(s): State<AppState>) -> Json<Value> {
     let health = s.orch.health().await;
     let active = s.orch.active().name.clone();
+    let (active1, active2) = nafs_core::config::split_selection(&active);
     let c = &s.cfg;
+    // The engine can be changed while the service runs, so what it cannot honour is worked out now, not at start.
+    let mut warnings = c.key_warnings.clone();
+    warnings.extend(c.inactive_options_for(&active));
     Json(json!({
-        "version": env!("CARGO_PKG_VERSION"), "config_hash": c.hash, "profile": c.assistant.profile, "active_backend": active, "auth_enabled": !s.tokens.is_empty(),
+        "version": env!("CARGO_PKG_VERSION"), "config_hash": c.hash, "config_warnings": warnings, "profile": c.assistant.profile, "active_backend": active, "active_engines": {"system1": active1, "system2": active2}, "auth_enabled": !s.tokens.is_empty(),
         "security": {"auth_enabled": !s.tokens.is_empty(), "bind": c.server.bind, "loopback_only": crate::security::is_loopback(&c.server.bind),
             "sandbox_isolation": nafs_verify::sandbox::isolation_available(), "retention_days": c.storage.retention_days, "tls": "terminate at a reverse proxy (deploy/tls/)", "same_origin_only": true},
         "uptime_s": s.started.elapsed().as_secs(), "inflight": s.orch.inflight.load(Ordering::Relaxed),
         "host": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH, "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)},
-        "backends": health.into_iter().map(|(name, label, kind, a, b)| json!({"name": name, "label": label, "kind": kind, "active": name == active, "system1": a, "system2": b})).collect::<Vec<_>>(),
+        "backends": health.into_iter().map(|(name, label, kind, a, b)| json!({"name": name, "label": label, "kind": kind, "active": name == active, "serves_system1": name == active1, "serves_system2": name == active2, "system1": a, "system2": b})).collect::<Vec<_>>(),
         "gate": {"k_samples": c.gate.k_samples, "lambda_default": c.gate.lambda_default, "cost_unit_s": c.gate.cost_unit_s, "loss_wrong": c.gate.loss_wrong,
                  "fixed": c.gate.fixed, "audit_fraction": c.gate.audit_fraction, "state": gate_view(&s)},
         "judge": c.judge, "audit": {"config": c.audit, "counts": s.store.audit_counts().unwrap_or(Value::Null)},
@@ -1711,7 +1756,15 @@ async fn system(State(s): State<AppState>) -> Json<Value> {
 }
 #[derive(Deserialize)]
 struct SetBackend {
-    name: String,
+    /// One engine for both roles (`"smiley"`), or one per role (`"peregrine/smiley"`).
+    #[serde(default)]
+    name: Option<String>,
+    /// Phase 39: the engine for System 1 alone (the other role keeps its engine unless named too).
+    #[serde(default)]
+    system1: Option<String>,
+    /// Phase 39: the engine for System 2 alone.
+    #[serde(default)]
+    system2: Option<String>,
     /// Switch even when the backend's servers do not answer a health check.
     #[serde(default)]
     force: bool,
@@ -1720,23 +1773,36 @@ async fn set_backend(
     State(s): State<AppState>,
     Json(b): Json<SetBackend>,
 ) -> ApiResult<Json<Value>> {
+    let (cur1, cur2) = nafs_core::config::split_selection(&s.orch.active().name);
+    let target = match (&b.name, &b.system1, &b.system2) {
+        (_, Some(_), _) | (_, _, Some(_)) => nafs_core::config::join_selection(
+            b.system1.as_deref().unwrap_or(&cur1),
+            b.system2.as_deref().unwrap_or(&cur2),
+        ),
+        (Some(n), None, None) => n.clone(),
+        (None, None, None) => {
+            return Err(NafsError::BadRequest("name, system1 or system2 is required".into()).into())
+        }
+    };
+    let Some(pair) = s.orch.pair(&target) else {
+        return Err(NafsError::BadRequest(format!("unknown backend '{target}'")).into());
+    };
     // Switching to a backend that is not running sends every request to dead servers (503), so it is
-    // refused unless forced.
+    // refused unless forced. Only the roles that move are checked.
     if !b.force {
-        let health = s.orch.health().await;
-        if let Some((_, label, _, h1, h2)) = health.iter().find(|h| h.0 == b.name) {
-            if !(h1.ok && h2.ok) {
-                let why = [h1, h2]
-                    .iter()
-                    .filter(|h| !h.ok)
-                    .map(|h| format!("{} at {} is not reachable", h.role, h.url))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(NafsError::BackendUnavailable(format!(
-                    "{label}: {why}. Start it first (see the System page), or pass \"force\": true."
-                ))
-                .into());
-            }
+        let (h1, h2) = tokio::join!(pair.s1.health(), pair.s2.health());
+        if !(h1.ok && h2.ok) {
+            let why = [&h1, &h2]
+                .iter()
+                .filter(|h| !h.ok)
+                .map(|h| format!("{} at {} is not reachable", h.role, h.url))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(NafsError::BackendUnavailable(format!(
+                "{}: {why}. Start it first (see the System page), or pass \"force\": true.",
+                pair.label
+            ))
+            .into());
         }
     }
     let before = s.orch.active().name.clone();
@@ -1744,18 +1810,20 @@ async fn set_backend(
     // prefill; the swap itself is one atomic pointer exchange, and requests already in flight keep the pair they
     // started on (they hold it by reference), so nothing is interrupted or re-sent.
     let t = std::time::Instant::now();
-    let warmed = match s.orch.pair(&b.name) {
-        Some(p) if before != b.name => s.orch.warm_pair(&p).await,
-        _ => 0,
+    let warmed = if before != pair.name {
+        s.orch.warm_pair(&pair).await
+    } else {
+        0
     };
     let warm_ms = t.elapsed().as_millis() as u64;
-    s.orch.set_active(&b.name)?;
+    s.orch.set_active(&pair.name)?;
     tracing::info!(
         "active backend switched from '{before}' to '{}' ({warmed} prefixes warmed in {warm_ms} ms)",
-        b.name
+        pair.name
     );
+    let (e1, e2) = nafs_core::config::split_selection(&pair.name);
     Ok(Json(
-        json!({"active_backend": b.name, "previous": before, "warmed_prefixes": warmed, "warm_ms": warm_ms,
+        json!({"active_backend": pair.name, "system1_engine": e1, "system2_engine": e2, "previous": before, "warmed_prefixes": warmed, "warm_ms": warm_ms,
         "in_flight": s.orch.inflight.load(std::sync::atomic::Ordering::SeqCst)}),
     ))
 }
@@ -1819,6 +1887,19 @@ pub fn spawn_background(s: AppState) {
                         );
                     }
                 }
+            }
+        });
+    }
+    // Phase 38: the reasoning cache builder, while no request is in flight (a request that arrives stops a build).
+    if s.cfg.arc.enabled && s.cfg.arc.build {
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(s2.cfg.arc.poll_s.max(1))).await;
+                if s2.orch.inflight.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let _ = s2.orch.run_one_arc_build(false).await;
             }
         });
     }

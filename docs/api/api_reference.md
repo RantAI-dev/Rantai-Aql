@@ -1,4 +1,4 @@
-# Nafs-Aql API reference (v1.6.0)
+# Nafs-Aql API reference (v1.8.0)
 
 Generated from `api/openapi.yaml` by `scripts/gen_api_reference.py`; do not edit by hand.
 
@@ -14,6 +14,64 @@ Version 1.4 (Phase 5) adds alerts with a drill, lab insights, resumable evaluati
 Version 1.5 (Phase 7) adds per-stage latency in usage.stages (queue, prefill, decode and KV-cache reuse for model stages) and GET /v1/perf/stages, the latency breakdown by stage.
 
 Authentication: send `Authorization: Bearer <token>` when the gateway runs with `NAFS_AUTH_TOKENS`. Browser requests must be same-origin (cross-origin requests get 403).
+
+## arc
+
+### `GET /v1/arc`
+
+The reasoning cache's settings, counts by status (trusted, candidate, quarantined), entries and build queue
+
+Responses: `200`, `403`.
+
+### `POST /v1/arc/build`
+
+Queue (or, with wait, run now) a build of one entry from a question and System 2's answer, or from a stored reply
+
+Request body: `question`, `answer`, `reasoning`, `expected`, `domain`, `reply_id`, `wait` (* = required).
+
+Responses: `200`, `400`, `403`.
+
+### `POST /v1/arc/compile`
+
+Compile trusted entries (all with all=true) into one standard-library Python module that answers template matches with no model
+
+Request body: `all` (* = required).
+
+Responses: `200`, `400`, `403`.
+
+### `POST /v1/arc/try`
+
+Answer a question from the cache alone (trust ignored, no fallback to the models)
+
+Request body: `question`*, `floor` (* = required).
+
+Responses: `200`, `400`, `403`.
+
+### `DELETE /v1/arc/{id}`
+
+Delete one entry
+
+Parameters: `id` (path, required).
+
+Responses: `200`, `403`, `404`.
+
+### `GET /v1/arc/{id}`
+
+One entry with its template, parameters, code, narration, statistics and similarity floor
+
+Parameters: `id` (path, required).
+
+Responses: `200`, `403`, `404`.
+
+### `POST /v1/arc/{id}/status`
+
+Set an entry's status after review (trusted answers, candidate runs beside the models, quarantined never runs)
+
+Parameters: `id` (path, required).
+
+Request body: `status`* (* = required).
+
+Responses: `200`, `403`, `404`.
 
 ## bench
 
@@ -427,7 +485,51 @@ Request body: `CodeAgentRequest` (* = required).
 
 Responses: `200`, `400`, `403`.
 
+### `GET /v1/harness/runs`
+
+The newest code-agent runs, without their files, and whether one is going now
+
+Responses: `200`, `403`.
+
+### `POST /v1/harness/runs`
+
+Start a code-agent run that can be watched and stopped; answers at once with the run's id (the body is that of /v1/harness/code)
+
+Request body: `CodeAgentRequest` (* = required).
+
+Responses: `202`, `400`, `403`, `409`.
+
+### `GET /v1/harness/runs/{run_id}`
+
+One code-agent run with its status (running, verified, exhausted, stopped, failed, interrupted), the steps so far and, when it has ended, its result
+
+Parameters: `run_id` (path, required).
+
+Responses: `200`, `403`, `404`.
+
+### `POST /v1/harness/runs/{run_id}/stop`
+
+Stop a run that is going; the model call in progress is ended and no partial edit is applied
+
+Parameters: `run_id` (path, required).
+
+Responses: `200`, `403`, `404`.
+
 ## knowledge
+
+### `POST /v1/export`
+
+Save Markdown as a file (md, txt, html, docx, pptx, xlsx, csv, tex, pdf), made on this machine by a fixed converter; no model is called
+
+Request body: `markdown`*, `format`*, `title` (* = required).
+
+Responses: `200`, `400`, `403`.
+
+### `GET /v1/export/formats`
+
+The formats /v1/export writes, each with its label, extension and media type
+
+Responses: `200`, `403`.
 
 ### `GET /v1/kb`
 
@@ -624,6 +726,12 @@ Parameters: `kb` (path, required).
 Request body: `query`*, `k`, `mode` (* = required).
 
 Responses: `200`, `400`, `404`, `403`, `503`.
+
+### `POST /v1/parse`
+
+Read one file (PDF, Word, PowerPoint, Excel, CSV, LaTeX, HTML, Markdown, text) and return its text as Markdown, without storing it; used to attach a file to one question
+
+Responses: `200`, `400`, `403`.
 
 ## lab
 
@@ -905,7 +1013,7 @@ Responses: `202`, `404`, `403`.
 - `EvalRunRequest`
 - `EvalRun`
 - `SelfModel`
-- `TraceState`: Automaton states: draft, flagged, deliberate, accepted, abstain
+- `TraceState`: Automaton states: draft, flagged, deliberate, accepted, abstain, and C for an answer from the reasoning cache (Phase 38)
 - `ConversationSummary`
 - `Dataset`
 - `Calibration`
